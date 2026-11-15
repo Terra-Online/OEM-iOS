@@ -1,0 +1,11 @@
+import {readFile,writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const source=path.resolve(root,'../Atlos/talos/apps/intel/src/data/generated/archive_contract.json');
+const contract=JSON.parse(await readFile(source,'utf8'));
+const archiveIds=[...new Set(Object.values(contract.categories).flat().filter(a=>a.acquisition.method!=='map').map(a=>a.id.trim()).filter(Boolean))].sort();
+const archiveIndexHash=createHash('sha256').update(JSON.stringify({schemaVersion:1,scope:'intel-archives',archives:archiveIds})).digest('hex');
+await writeFile(path.join(root,'OEMiOS/Resources/Assets/archive-progress.json'),JSON.stringify({archiveIndexHash,archiveIds,source:'Atlos/talos/apps/intel/src/data/generated/archive_contract.json'},null,2)+'\n');
+console.log(`Archive namespace: ${archiveIds.length} non-map IDs, ${archiveIndexHash}`);

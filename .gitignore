@@ -1,0 +1,50 @@
+# Xcode
+DerivedData/
+build/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# Signing and local configuration
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.cer
+Secrets.xcconfig
+Local.xcconfig
+*.local.xcconfig
+
+# macOS
+.DS_Store
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs and local reports
+*.log
+coverage/
+xcresult/
+
+# Local documentation, development records, and generated assets
+/README.md
+/AGENTS.md
+/CLAUDE.md
+/docs/
+/.agents/
+/.codex/
+/OEMiOS/Resources/
+/reports/
+/recordings/
+/screenshots/
+.env
+.env.*
+*.xcresult/
