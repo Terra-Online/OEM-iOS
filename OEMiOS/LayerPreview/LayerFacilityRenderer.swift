@@ -7,25 +7,43 @@ import simd
     private struct Vertex {
         var start, end, shape: SIMD4<Float>
     }
-    private struct Key: Hashable {
+    struct Key: Hashable {
         let kind: String
         let tiers: [Int]
     }
-    private struct Batch {
+    // The GPU buffer is fully populated before this batch leaves the preparation task.
+    struct Batch: @unchecked Sendable {
         let key: Key
         let vertices: MTLBuffer
         let count: Int
         let instanced: Bool
         let light, dark: SIMD4<Float>
     }
-    private let device: MTLDevice
-    private let pipeline: MTLRenderPipelineState
-    private let depth: MTLDepthStencilState?
-    private var batches: [Batch] = []
+    private struct Pipeline {
+        let state: MTLRenderPipelineState
+        let depth: MTLDepthStencilState?
+    }
+
+    private struct PipelineKey: Hashable {
+        let device: ObjectIdentifier
+        let colorFormat, depthFormat: MTLPixelFormat
+        let sampleCount: Int
+    }
+
+    private nonisolated static let pipelineCache = MetalPipelineCache<PipelineKey, Pipeline>()
+    private let pipeline: Pipeline
 
     nonisolated init(device: MTLDevice, colorFormat: MTLPixelFormat, depthFormat: MTLPixelFormat, sampleCount: Int) throws {
-        self.device = device
-        let library = try device.makeLibrary(source: Self.shader, options: nil)
+        let key = PipelineKey(device: ObjectIdentifier(device), colorFormat: colorFormat,
+                              depthFormat: depthFormat, sampleCount: sampleCount)
+        pipeline = try Self.pipelineCache.value(for: key) {
+            try Self.makePipeline(device: device, colorFormat: colorFormat, depthFormat: depthFormat, sampleCount: sampleCount)
+        }
+    }
+
+    private nonisolated static func makePipeline(device: MTLDevice, colorFormat: MTLPixelFormat,
+                                                  depthFormat: MTLPixelFormat, sampleCount: Int) throws -> Pipeline {
+        let library = try MetalShaders.library(for: device)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = "Layer facilities"
         descriptor.vertexFunction = library.makeFunction(name: "facilityVertex")
@@ -40,16 +58,17 @@ import simd
         attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
         attachment.sourceAlphaBlendFactor = .one
         attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
         let state = MTLDepthStencilDescriptor()
         state.depthCompareFunction = .lessEqual
         state.isDepthWriteEnabled = false
-        depth = device.makeDepthStencilState(descriptor: state)
+        return Pipeline(state: pipeline, depth: device.makeDepthStencilState(descriptor: state))
+
     }
 
-    func clear() { batches.removeAll() }
-
-    func add(scene: LayerSceneData, world: (SIMD3<Float>) -> SIMD3<Float>) {
+    nonisolated static func prepare(scene: LayerSceneData, device: MTLDevice,
+                                    world: (SIMD3<Float>) -> SIMD3<Float>) -> [Batch] {
+        var batches: [Batch] = []
         let tiers = Dictionary(scene.floors.map { ($0.id, $0.number) }, uniquingKeysWith: { first, _ in first })
         var groups: [Key: [Vertex]] = [:]
         func key(_ kind: String, _ floors: [Int]) -> Key {
@@ -111,10 +130,11 @@ import simd
                     light: SIMD4(color(key.kind, dark: false), rainbow), dark: SIMD4(color(key.kind, dark: true), rainbow)))
             }
         }
+        return batches
     }
 
-    private static let corners: [SIMD2<Float>] = [[0, -1], [1, -1], [0, 1], [0, 1], [1, -1], [1, 1]]
-    private static func stroke(_ points: [Point], width: Float, period: Float, into result: inout [Vertex]) {
+    private nonisolated static let corners: [SIMD2<Float>] = [[0, -1], [1, -1], [0, 1], [0, 1], [1, -1], [1, 1]]
+    private nonisolated static func stroke(_ points: [Point], width: Float, period: Float, into result: inout [Vertex]) {
         var distance: Float = 0
         for (a, b) in zip(points, points.dropFirst()) {
             let length = simd_distance(a, b)
@@ -124,11 +144,11 @@ import simd
         }
     }
 
-    private static func cap(_ p: Point, shape: Float, diameter: Float, into result: inout [Vertex]) {
+    private nonisolated static func cap(_ p: Point, shape: Float, diameter: Float, into result: inout [Vertex]) {
         result.append(Vertex(start: SIMD4(p, diameter), end: .zero, shape: SIMD4(0, 0, shape, 0)))
     }
 
-    private static func bridge(points: [Point], surface: LayerSurfaceIndices?, into result: inout [Vertex]) {
+    private nonisolated static func bridge(points: [Point], surface: LayerSurfaceIndices?, into result: inout [Vertex]) {
         func vertex(_ p: Point, _ uv: SIMD2<Float>, edged: Bool) -> Vertex {
             Vertex(start: SIMD4(p, 0), end: .zero, shape: SIMD4(uv.x, uv.y, edged ? 4 : 5, 0))
         }
@@ -154,7 +174,7 @@ import simd
         }
     }
 
-    private func color(_ kind: String, dark: Bool) -> SIMD3<Float> {
+    private nonisolated static func color(_ kind: String, dark: Bool) -> SIMD3<Float> {
         let rgb: SIMD3<Float>
         switch kind {
         case "rope": rgb = dark ? [255, 252, 81] : [255, 139, 56]
@@ -169,11 +189,11 @@ import simd
         return rgb / 255
     }
 
-    func draw(encoder: MTLRenderCommandEncoder, camera: LayerCamera, size: CGSize,
+    func draw(encoder: MTLRenderCommandEncoder, batches: [Batch], camera: LayerCamera, size: CGSize,
               floor: Int?, dark: Bool, hidden: Set<String> = [], opacity: Float = 1) {
         guard opacity > 0, size.width > 0, size.height > 0, !batches.isEmpty else { return }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setDepthStencilState(depth)
+        encoder.setRenderPipelineState(pipeline.state)
+        encoder.setDepthStencilState(pipeline.depth)
         encoder.setCullMode(.none)
         var opacity = opacity
         encoder.setFragmentBytes(&opacity, length: MemoryLayout<Float>.size, index: 1)
@@ -201,60 +221,4 @@ import simd
         }
     }
 
-    nonisolated private static let shader = """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct FacilityVertex { float4 a, b, shape; };
-    struct FacilityVarying { float4 position [[position]]; float2 uv; float2 xz; float dash; float shape; };
-    vertex FacilityVarying facilityVertex(uint index [[vertex_id]], uint instance [[instance_id]], device const FacilityVertex* vertices [[buffer(0)]],
-                                           constant float4x4& matrix [[buffer(1)]], constant float4& screen [[buffer(2)]]) {
-        FacilityVertex v = vertices[screen.w > 0 ? instance : index];
-        if (screen.w > 0) {
-            float2 corner = float2(index & 1, (index >> 1) * 2.0 - 1.0);
-            if (v.shape.z == 0) {
-                v.b.w = corner.x == 0 ? v.shape.x : v.b.w;
-            } else {
-                corner.x = corner.x * 2.0 - 1.0;
-            }
-            v.shape.xy = corner;
-        }
-        float4 p = matrix * float4(v.a.xyz, 1);
-        float2 uv = v.shape.xy;
-        if (v.shape.z == 0) {
-            float4 q = matrix * float4(v.b.xyz, 1);
-            float2 delta = (q.xy - p.xy) * screen.xy;
-            float2 side = float2(-delta.y, delta.x) / max(length(delta), 1e-6);
-            p = mix(p, q, v.shape.x);
-            p.xy += side * (v.shape.y * v.a.w) / screen.xy;
-            uv.x = v.b.w * screen.z;
-        } else if (v.shape.z < 4) {
-            p.xy += v.shape.xy * v.a.w / screen.xy;
-        }
-        p.z -= 0.000002;
-        return { p, uv, v.a.xz, v.shape.w, v.shape.z };
-    }
-    fragment float4 facilityFragment(FacilityVarying v [[stage_in]], constant float4& ink [[buffer(0)]],
-                                     constant float& opacity [[buffer(1)]]) {
-        float alpha = 1.0;
-        float3 color = ink.rgb;
-        if (v.shape < 0.5 && v.dash > 0 && fmod(v.uv.x, v.dash) > 4.0) discard_fragment();
-        if (v.shape == 1 && abs(v.uv.x) > (1.0 - v.uv.y) * 0.5) discard_fragment();
-        if (v.shape == 2 && dot(v.uv, v.uv) > 1) discard_fragment();
-        if (v.shape >= 4) {
-            float phase = (v.uv.x - v.uv.y) / 1.45;
-            float pixel = max(fwidth(phase), 0.001);
-            float stripe = 1 - smoothstep(0.22 - pixel * 0.5, 0.22 + pixel * 0.5, abs(fract(phase) - 0.5));
-            stripe = mix(stripe, 0.44f, smoothstep(0.25, 0.8, pixel));
-            alpha = mix(0.12f, 0.87f, stripe);
-            if (v.shape == 4 && min(v.uv.y, 3.2 - v.uv.y) < 0.25) alpha = 1;
-            if (ink.w > 0) {
-                float phaseTint = dot(v.xz, float2(0.042, 0.030)) + 0.10 * sin(0.072 * v.xz.y);
-                float3 hue = 0.5 + 0.5 * cos(6.28318 * (phaseTint + float3(0, 0.667, 0.333)));
-                color = mix(color, hue, 0.58f);
-            }
-        }
-        return float4(color, alpha * opacity);
-    }
-    """
 }
-

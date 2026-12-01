@@ -11,7 +11,8 @@ enum LaunchOptions {
     static let developmentLogin = arguments.contains("--dev-login")
     static let pointID = value("--parity-point=")
     static let zoomBenchmark = arguments.contains("--map-zoom-benchmark")
-    static let panBenchmark = arguments.contains("--map-pan-benchmark") || zoomBenchmark
+    static let inertiaBenchmark = arguments.contains("--map-inertia-benchmark")
+    static let panBenchmark = arguments.contains("--map-pan-benchmark") || zoomBenchmark || inertiaBenchmark
     static let benchmarkRegion = value("--benchmark-region=")
     static let benchmarkSelectAll = panBenchmark && arguments.contains("--benchmark-select-all")
     static let benchmarkUnclustered = panBenchmark && arguments.contains("--benchmark-unclustered")

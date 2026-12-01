@@ -39,6 +39,10 @@
 		989480ED30A8EFEA0009DB45 /* MapViewport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 989480EC30A8EFEA0009DB45 /* MapViewport.swift */; };
 		989480EF30A99CA00009DB45 /* SidebarPager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 989480EE30A99CA00009DB45 /* SidebarPager.swift */; };
 		989480F130A99CA00009DB45 /* FilterSidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 989480F030A99CA00009DB45 /* FilterSidebar.swift */; };
+		989E189830BF340C004052DC /* MetalShaders.swift in Sources */ = {isa = PBXBuildFile; fileRef = 989E189730BF340C004052DC /* MetalShaders.swift */; };
+		989E189A30BF340C004052DC /* LayerGraphics.metal in Sources */ = {isa = PBXBuildFile; fileRef = 989E189930BF340C004052DC /* LayerGraphics.metal */; };
+		989E189C30BF340C004052DC /* LayerFacilityRenderer.metal in Sources */ = {isa = PBXBuildFile; fileRef = 989E189B30BF340C004052DC /* LayerFacilityRenderer.metal */; };
+		989E189E30BF340D004052DC /* MarkerRenderer.metal in Sources */ = {isa = PBXBuildFile; fileRef = 989E189D30BF340D004052DC /* MarkerRenderer.metal */; };
 		9CFAF0FBB7760741689BD312 /* MapOverlayGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C9B3996D7AED67085F98366 /* MapOverlayGeometry.swift */; };
 		A00000000000000000000021 /* OEMiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000011 /* OEMiOSApp.swift */; };
 		A00000000000000000000022 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000012 /* ContentView.swift */; };
@@ -101,6 +105,10 @@
 		989480EC30A8EFEA0009DB45 /* MapViewport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapViewport.swift; sourceTree = "<group>"; };
 		989480EE30A99CA00009DB45 /* SidebarPager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarPager.swift; sourceTree = "<group>"; };
 		989480F030A99CA00009DB45 /* FilterSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilterSidebar.swift; sourceTree = "<group>"; };
+		989E189730BF340C004052DC /* MetalShaders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalShaders.swift; sourceTree = "<group>"; };
+		989E189930BF340C004052DC /* LayerGraphics.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = LayerGraphics.metal; sourceTree = "<group>"; };
+		989E189B30BF340C004052DC /* LayerFacilityRenderer.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = LayerFacilityRenderer.metal; sourceTree = "<group>"; };
+		989E189D30BF340D004052DC /* MarkerRenderer.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = MarkerRenderer.metal; sourceTree = "<group>"; };
 		A00000000000000000000010 /* OEMiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OEMiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000011 /* OEMiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OEMiOSApp.swift; sourceTree = "<group>"; };
 		A00000000000000000000012 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -177,6 +185,8 @@
 				983E878730BF06C6003EFDBD /* LayerFacilityRenderer.swift */,
 				983E878930BF070D003EFDBD /* LayerLegendView.swift */,
 				983E878B30BF0F7B003EFDBD /* LayerCaptionView.swift */,
+				989E189930BF340C004052DC /* LayerGraphics.metal */,
+				989E189B30BF340C004052DC /* LayerFacilityRenderer.metal */,
 			);
 			path = LayerPreview;
 			sourceTree = "<group>";
@@ -210,6 +220,7 @@
 				B00000000000000000000005 /* MessageFormat.swift */,
 				989480E230A8693C0009DB45 /* OutsideTap.swift */,
 				B00000000000000000000004 /* AppPanels.swift */,
+				989E189730BF340C004052DC /* MetalShaders.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -312,6 +323,7 @@
 				A00000000000000000000016 /* DrawerPanels.swift */,
 				989480EE30A99CA00009DB45 /* SidebarPager.swift */,
 				989480F030A99CA00009DB45 /* FilterSidebar.swift */,
+				989E189D30BF340D004052DC /* MarkerRenderer.metal */,
 			);
 			path = Map;
 			sourceTree = "<group>";
@@ -398,6 +410,7 @@
 				51F85D2027721C155F79D604 /* MapPresentation.swift in Sources */,
 				21AF268EE6C746FAA2368336 /* InteractionTrace.swift in Sources */,
 				983E878230BF0623003EFDBD /* LayerGraphics.swift in Sources */,
+				989E189C30BF340C004052DC /* LayerFacilityRenderer.metal in Sources */,
 				983E878C30BF0F7B003EFDBD /* LayerCaptionView.swift in Sources */,
 				0B7D2C8BFE22BBBB7E890D4A /* PanBenchmark.swift in Sources */,
 				7B4AC940F37F731B38A8651B /* SessionStore.swift in Sources */,
@@ -418,6 +431,8 @@
 				B55578BEABE125D28A17E76E /* LocatorState.swift in Sources */,
 				DFA284EB2E9F71B796169AED /* AccountPanel.swift in Sources */,
 				5E0C3F44D715E87C8637B7F3 /* NotificationsPanel.swift in Sources */,
+				989E189E30BF340D004052DC /* MarkerRenderer.metal in Sources */,
+				989E189A30BF340C004052DC /* LayerGraphics.metal in Sources */,
 				3F562513C9489ACA08881863 /* LocatorPanel.swift in Sources */,
 				00F199B349CE32A8C57EBDE8 /* CommunityViews.swift in Sources */,
 				983E878830BF06C6003EFDBD /* LayerFacilityRenderer.swift in Sources */,
@@ -439,6 +454,7 @@
 				A00000000000000000000024 /* MapTopBar.swift in Sources */,
 				A00000000000000000000025 /* MapControlRail.swift in Sources */,
 				983E878630BF0634003EFDBD /* LayerOverlays.swift in Sources */,
+				989E189830BF340C004052DC /* MetalShaders.swift in Sources */,
 				A00000000000000000000026 /* DrawerPanels.swift in Sources */,
 				989480E930A8B4B20009DB45 /* CardComparisonPreview.swift in Sources */,
 				A00000000000000000000027 /* Palette.swift in Sources */,

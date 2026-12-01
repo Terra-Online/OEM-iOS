@@ -30,7 +30,7 @@ struct MapGestureFixture: View {
         } content: {
             ZStack(alignment: .topLeading) {
                 Color(white: 0.94)
-                MapViewport(scale: $scale, overdragged: $overdragged, recenterToken: reset) { presentation in
+                MapViewport(scale: $scale, overdragged: $overdragged, recenterToken: reset, cameraRevision: map.cameraRevision) { presentation in
                     ProbeTiles(presentation: presentation, region: map.region)
                 }
                 Button("Reset") { reset += 1 }

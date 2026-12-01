@@ -25,7 +25,8 @@ private struct PanSamples {
         return ["count": values.count, "totalMs": values.reduce(0, +) * 1_000,
                 "meanMs": values.isEmpty ? 0 : values.reduce(0, +) * 1_000 / Double(values.count),
                 "p50Ms": percentile(0.5), "p95Ms": percentile(0.95), "p99Ms": percentile(0.99),
-                "maximumMs": percentile(1), "over25Ms": values.filter { $0 > 0.025 }.count,
+                "maximumMs": percentile(1), "over120HzBudget": values.filter { $0 > 1.0 / 120 }.count,
+                "over25Ms": values.filter { $0 > 0.025 }.count,
                 "over50Ms": values.filter { $0 > 0.050 }.count, "over100Ms": values.filter { $0 > 0.100 }.count]
     }
 }
@@ -77,7 +78,7 @@ private extension Array where Element: Numeric {
         // Same warm and measured path, expressed in screen points. Include long
         // vertical and diagonal legs and reversals rather than tiny local pans.
         let width = size.width * 2, height = size.height * 2
-        path = [.zero, CGPoint(x: 0, y: height), .zero, CGPoint(x: width, y: height),
+        path = LaunchOptions.inertiaBenchmark ? [] : [.zero, CGPoint(x: 0, y: height), .zero, CGPoint(x: width, y: height),
                 CGPoint(x: -width, y: -height), .zero]
         func argument(_ name: String, fallback: Double, range: ClosedRange<Double>) -> Double {
             let prefix = "--map-pan-benchmark-\(name)="
@@ -158,6 +159,7 @@ private extension Array where Element: Numeric {
     }
 
     private func replay(at fraction: Double) -> CGPoint? {
+        if LaunchOptions.inertiaBenchmark { return step(.zero, factor) }
         guard let zoomRange else { return step(point(at: fraction), factor) }
         let phase = fraction * .pi * 4
         let weight = (1 - cos(phase)) / 2
@@ -198,6 +200,14 @@ private extension Array where Element: Numeric {
         report["path"] = path.map { [$0.x, $0.y] }
         if let zoomRange { report["zoomFactorRange"] = [zoomRange.lowerBound, zoomRange.upperBound] }
         report["metrics"] = samples.mapValues(\.report)
+        if ProcessInfo.processInfo.arguments.contains("--benchmark-samples") {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("map-frame-samples.json")
+            do {
+                let milliseconds = samples.mapValues { $0.values.map { $0 * 1_000 } }
+                try JSONEncoder().encode(milliseconds).write(to: file, options: .atomic)
+                report["samplesFile"] = file.path
+            } catch { report["samplesError"] = error.localizedDescription }
+        }
         let counts = activeMarkers.sorted()
         if let maximum = counts.last {
             report["activeMarkers"] = ["samples": counts.count, "p50": counts.percentile(0.5),

@@ -11,7 +11,7 @@ struct MapSurface: View {
             // The pattern is screen-fixed, including during UIKit's zoom spring.
             // Keeping it outside the zooming view avoids inverse-scale jumps.
             MapBackground(overdragged: overdragged)
-            MapViewport(scale: $scale, overdragged: $overdragged, recenterToken: recenterToken) { presentation in
+            MapViewport(scale: $scale, overdragged: $overdragged, recenterToken: recenterToken, cameraRevision: map.cameraRevision) { presentation in
                 MapContent(presentation: presentation)
             }
             .contentShape(Rectangle())
@@ -386,7 +386,7 @@ private struct MapTiles: View {
     var body: some View {
         let request = imagery.requested
         ZStack(alignment: .topLeading) {
-            if let request, let current = imagery.current, current.request.region == request.region, current.request != request {
+            if let request, let current = imagery.current, current.request.scene == request.scene, current.request != request {
                 // Cover newly exposed areas while a new viewport is decoding.
                 tiles(current.atlas, batch: current)
             }
@@ -452,6 +452,7 @@ private struct TilePlane: UIViewRepresentable {
         private let floors = CALayer()
         private var entries: [TileRequest.Tile] = []
         private var displayScale: CGFloat = 1
+        private var laidOutCamera: MapCamera?
         private var region = ""
         private weak var presentation: MapPresentation?
 
@@ -510,10 +511,10 @@ private struct TilePlane: UIViewRepresentable {
                 self.presentation?.remove(self)
                 self.presentation = presentation
                 presentation.add(self)
-            } else { present(presentation.camera, region: presentation.region) }
+            }
         }
         func present(_ camera: MapCamera, region: String) {
-            guard region == self.region else { return }
+            guard region == self.region, camera != laidOutCamera else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layout(camera)
@@ -524,6 +525,7 @@ private struct TilePlane: UIViewRepresentable {
             let started = MapPanProbe.isActive ? CACurrentMediaTime() : 0
             defer { if started > 0 { MapPanProbe.record("tiles.geometry", seconds: CACurrentMediaTime() - started) } }
             #endif
+            laidOutCamera = camera
             let bounds = CGRect(origin: .zero, size: camera.size)
             base.frame = bounds
             floors.frame = bounds
@@ -576,8 +578,8 @@ private struct TileRequest: Hashable {
             let side = 200 / pow(2, Double(level)) * camera.factor
             x0 = Int(floor(-camera.origin.x / side)) - 1
             y0 = Int(floor(-camera.origin.y / side)) - 1
-            x1 = Int(ceil((camera.size.width - camera.origin.x) / side)) + 1
-            y1 = Int(ceil((camera.size.height - camera.origin.y) / side)) + 1
+            x1 = Int(ceil((camera.size.width - camera.origin.x) / side))
+            y1 = Int(ceil((camera.size.height - camera.origin.y) / side))
         }
     }
     struct Signature: Hashable {
@@ -675,6 +677,7 @@ private struct TileRequest: Hashable {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var decoding: Task<[String: UIImage], Never>?
     @ObservationIgnored private var transition: Task<Void, Never>?
+    @ObservationIgnored private var omitPrefetch: TileRequest.Signature?
     @ObservationIgnored private var skipTransition = false
     @ObservationIgnored private var frame: Frame?
     @ObservationIgnored private var regionCameras: [String: MapCamera] = [:]
@@ -720,6 +723,7 @@ private struct TileRequest: Hashable {
             self.pendingSignature = nil
             guard self.map?.region == signature.region, self.requested?.signature != signature else { return }
             self.decoding?.cancel()
+            self.omitPrefetch = nil
             self.requested = TileRequest(signature: signature)
         }
     }
@@ -739,64 +743,118 @@ private struct TileRequest: Hashable {
         guard requested == request, !Task.isCancelled else { return }
         generation += 1
         let ticket = generation
-        // Complete the dissolve before allocating a third generation. Drain
-        // cancelled workers before starting replacements during a fast pan.
-        finishTransition()
         if let decoding {
             decoding.cancel()
             _ = await decoding.value
         }
         guard requested == request, ticket == generation, !Task.isCancelled else { return }
 
-        var paths = Set<String>()
-        let tiles = (request.tiles + request.atlas).filter { paths.insert($0.path).inserted }
-        let existing = current.flatMap { batch in
-            batch.request.dim == request.dim ? batch.images.filter { paths.contains($0.key) } : nil
-        } ?? [:]
-        let missing = tiles.filter { existing[$0.path] == nil }
-        let decoding = Task.detached(priority: .userInitiated) {
-            var images = existing
-            let workers = min(4, missing.count)
+        let live = frame.flatMap { $0.region == request.region ? $0.camera : nil } ?? camera
+        let viewport = CGRect(origin: .zero, size: live.size)
+        // Shared pixel edges are rounded when displayed. Include a point of
+        // overscan so fractional camera positions cannot expose a missing edge.
+        let visible = request.tiles.filter {
+            $0.frame(camera: live, displayScale: 1).intersects(viewport.insetBy(dx: -1, dy: -1))
+        }
+        var paths = Set(visible.map(\.path))
+        let remaining = (request.tiles + request.atlas).filter { paths.insert($0.path).inserted }
+
+        var images: [String: UIImage] = [:]
+        let sameKey = current?.request.key == request.key
+        for tile in visible {
+            if let image = reusableImage(tile, for: request) { images[tile.path] = image }
+        }
+        // Retain ready neighbours during a pan. For scene changes keep the
+        // overlapping planes small until their dissolve has finished.
+        if sameKey && previous == nil {
+            for tile in remaining {
+                if let image = reusableImage(tile, for: request) { images[tile.path] = image }
+            }
+        }
+        let missing = visible.filter { images[$0.path] == nil }
+        if !missing.isEmpty {
+            guard let loaded = await decode(missing, request: request, ticket: ticket, cacheResult: true) else { return }
+            images.merge(loaded) { _, new in new }
+        }
+        promote(Batch(request: request, images: images, camera: live))
+
+        if let transition { await transition.value }
+        guard requested == request, ticket == generation, !Task.isCancelled else { return }
+        guard omitPrefetch != request.signature else { return }
+        let before = images.count
+        let deferred = remaining.filter { tile in
+            if images[tile.path] == nil { images[tile.path] = reusableImage(tile, for: request) }
+            return images[tile.path] == nil
+        }
+        if !deferred.isEmpty {
+            guard let loaded = await decode(deferred, request: request, ticket: ticket, cacheResult: false) else { return }
+            images.merge(loaded) { _, new in new }
+        }
+        if images.count != before { current = Batch(request: request, images: images, camera: live) }
+    }
+
+    private func reusableImage(_ tile: TileRequest.Tile, for request: TileRequest) -> UIImage? {
+        if let current, (!tile.isBase || current.request.dim == request.dim),
+           let image = current.images[tile.path] { return image }
+        return TileImages.cached(path: tile.path, dim: request.dim && tile.isBase)
+    }
+
+    private func decode(_ tiles: [TileRequest.Tile], request: TileRequest, ticket: Int, cacheResult: Bool) async -> [String: UIImage]? {
+        let worker = Task.detached(priority: .userInitiated) {
+            var images: [String: UIImage] = [:]
+            let workers = min(4, tiles.count)
             await withTaskGroup(of: [String: UIImage].self) { group in
                 for lane in 0..<workers {
                     group.addTask {
                         var decoded: [String: UIImage] = [:]
-                        for index in stride(from: lane, to: missing.count, by: workers) {
+                        for index in stride(from: lane, to: tiles.count, by: workers) {
                             guard !Task.isCancelled else { break }
-                            let tile = missing[index]
-                            decoded[tile.path] = TileImages.load(path: tile.path, dim: request.dim && tile.isBase)
+                            let tile = tiles[index]
+                            decoded[tile.path] = TileImages.load(path: tile.path, dim: request.dim && tile.isBase, cacheResult: cacheResult)
                         }
                         return decoded
                     }
                 }
-                for await decoded in group { images.merge(decoded, uniquingKeysWith: { first, _ in first }) }
+                for await decoded in group { images.merge(decoded) { first, _ in first } }
             }
-            return Task.isCancelled ? [:] : images
+            return images
         }
-        self.decoding = decoding
+        decoding = worker
         let loaded = await withTaskCancellationHandler {
-            await decoding.value
+            await worker.value
         } onCancel: {
-            decoding.cancel()
+            worker.cancel()
         }
-        guard ticket == generation else { return }
-        self.decoding = nil
-        guard requested == request, !Task.isCancelled, !decoding.isCancelled else { return }
-        let latestCamera = frame.flatMap { $0.region == request.region ? $0.camera : nil } ?? camera
-        promote(Batch(request: request, images: loaded, camera: latestCamera))
+        guard ticket == generation else { return nil }
+        decoding = nil
+        guard requested == request, !Task.isCancelled, !worker.isCancelled else { return nil }
+        return loaded
     }
 
     func releaseMemory() {
         finishTransition()
+        omitPrefetch = requested?.signature
+        if requested == current?.request {
+            generation += 1
+            decoding?.cancel()
+            decoding = nil
+        }
         skipTransition = requested != current?.request
         TileImages.cache.removeAllObjects()
         if let batch = current {
-            let visiblePaths = Set(batch.request.tiles.map(\.path))
-            let images = batch.images.filter { visiblePaths.contains($0.key) }
-            if images.count != batch.images.count {
-                current = Batch(request: batch.request, images: images, camera: batch.camera)
-            }
+            let compact = visibleBatch(batch)
+            if compact.images.count < batch.images.count { current = compact }
         }
+    }
+
+    private func visibleBatch(_ batch: Batch) -> Batch {
+        let camera = camera(for: batch)
+        let viewport = CGRect(origin: .zero, size: camera.size).insetBy(dx: -1, dy: -1)
+        var images: [String: UIImage] = [:]
+        for tile in batch.request.tiles where tile.frame(camera: camera, displayScale: 1).intersects(viewport) {
+            images[tile.path] = batch.images[tile.path]
+        }
+        return Batch(request: batch.request, images: images, camera: camera)
     }
 
     private func finishTransition() {
@@ -812,16 +870,20 @@ private struct TileRequest: Hashable {
     }
 
     private func promote(_ batch: Batch) {
+        if previous != nil, current?.request.key != batch.request.key { finishTransition() }
         let old = current
         current = batch
         let shouldAnimate = !skipTransition && !UIAccessibility.isReduceMotionEnabled
         skipTransition = false
         guard shouldAnimate, let old, old.request.key != batch.request.key else { return }
-        let additionalBytes = old.images.reduce(0) { bytes, entry in
+        // Only the outgoing visible tiles participate in the dissolve. Its
+        // safety margin and coarse fallback need not count against the overlap.
+        let outgoing = visibleBatch(old)
+        let additionalBytes = outgoing.images.reduce(0) { bytes, entry in
             bytes + (batch.images[entry.key] === entry.value ? 0 : TileImages.byteCost(entry.value))
         }
         guard batch.decodedBytes + additionalBytes <= TileImages.overlapLimit else { return }
-        previous = old
+        previous = outgoing
         progress = 0
         let duration = old.request.region != batch.request.region ? 0.10
             : old.request.scene == batch.request.scene ? 0.08 : 0.20
@@ -854,11 +916,16 @@ private enum TileImages {
         (dim ? path + "#dim" : path) as NSString
     }
 
-    static func load(path: String, dim: Bool) -> UIImage? {
-        if let cached = cache.object(forKey: key(path, dim: dim)) { return cached }
+    static func cached(path: String, dim: Bool) -> UIImage? {
+        cache.object(forKey: key(path, dim: dim))
+    }
+
+    static func load(path: String, dim: Bool, cacheResult: Bool = true) -> UIImage? {
+        if let cached = cached(path: path, dim: dim) { return cached }
         return autoreleasepool {
-            guard let image = OEMResources.uncachedImage(path) else { return nil }
-            return prepare(image, path: path, dim: dim)
+            let normal = dim ? cached(path: path, dim: false) : nil
+            guard let image = normal ?? OEMResources.uncachedImage(path) else { return nil }
+            return prepare(image, path: path, dim: dim, cacheResult: cacheResult)
         }
     }
 
@@ -867,7 +934,7 @@ private enum TileImages {
             ?? Int(image.size.width * image.size.height * image.scale * image.scale * 4)
     }
 
-    static func prepare(_ image: UIImage, path: String, dim: Bool = false) -> UIImage {
+    static func prepare(_ image: UIImage, path: String, dim: Bool = false, cacheResult: Bool = true) -> UIImage {
         let key = key(path, dim: dim)
         if let cached = cache.object(forKey: key) { return cached }
         // preparingForDisplay can retain a lazy WebP CGImage provider. Canvas
@@ -890,7 +957,9 @@ private enum TileImages {
                 }
             }
         }
-        if !Task.isCancelled { cache.setObject(prepared, forKey: key, cost: byteCost(prepared)) }
+        // The active batch already owns its margin and coarse atlas. Keeping
+        // those in the revisit cache would evict recently displayed scenes.
+        if cacheResult && !Task.isCancelled { cache.setObject(prepared, forKey: key, cost: byteCost(prepared)) }
         return prepared
     }
 }

@@ -35,12 +35,16 @@ struct MapMotion {
         let duration: Double
     }
 
-    mutating func configure(coverage: MapCoverage, size: CGSize) {
+    mutating func configure(coverage: MapCoverage, size: CGSize, position: (center: CGPoint, factor: CGFloat)? = nil) {
         self.coverage = coverage
         self.size = size
         maximumFactor = max(1, coverage.maximumScale * 4)
         domain = nil
-        update(center, factor: factor, elastic: false)
+        if let position {
+            set(center: position.center, factor: position.factor)
+        } else {
+            update(center, factor: factor, elastic: false)
+        }
     }
 
     mutating func interrupt() {
@@ -119,14 +123,21 @@ struct MapMotion {
 
     mutating func advance(at time: Double) {
         if phase == .inertia {
-            let dt = max(0, min(0.05, time - (previousTime ?? time)))
-            previousTime = time
-            let decay = exp(-5 * dt), travel = (1 - decay) / 5
+            guard let previousTime, time > previousTime else { return }
+            // Integrate only to the stopping speed, even if a callback spans it.
+            let decayRate: CGFloat = 5
+            let stopSpeed: CGFloat = 20
+            let untilStop = max(0, log(hypot(velocity.x, velocity.y) / stopSpeed) / decayRate)
+            let elapsed = time - previousTime
+            let dt = min(elapsed, untilStop)
+            self.previousTime = time
+            let decay = exp(-decayRate * dt)
+            let travel = (1 - decay) / decayRate
             let next = CGPoint(x: center.x + velocity.x * travel / factor, y: center.y + velocity.y * travel / factor)
             velocity = CGPoint(x: velocity.x * decay, y: velocity.y * decay)
             update(next, factor: factor, elastic: true)
-            if boundary.distance * factor > 0.5 { startReturn(at: time) }
-            else if hypot(velocity.x, velocity.y) < 20 { end(at: time) }
+            if boundary.distance * factor > 0.5 { startReturn(at: previousTime + dt) }
+            else if elapsed >= untilStop { end(at: time) }
         } else if let transition, phase == .returning || phase == .navigation {
             let elapsed = max(0, time - transition.start)
             let t = min(1, elapsed / transition.duration)

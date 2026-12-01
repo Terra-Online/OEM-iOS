@@ -9,7 +9,7 @@ struct LayerOverlayState: Equatable {
     let tier: Int?
     let slice: Float?
 
-    @MainActor init(map: MapState, input: LayerMetalView, dark: Bool) {
+    @MainActor init(map: MapState, input: LayerMetalView, dark: Bool, arrival: Bool = false) {
         language = map.language
         selected = map.selected
         collected = map.collected
@@ -18,8 +18,8 @@ struct LayerOverlayState: Equatable {
         labels = map.labelsEnabled
         hideCompleted = map.hideCompleted
         self.dark = dark || input.mode == .dial
-        tier = input.floor
-        slice = input.elevationSlice
+        tier = arrival ? nil : input.floor
+        slice = arrival ? nil : input.elevationSlice
     }
 }
 
@@ -43,8 +43,10 @@ final class LayerOverlays: UIView {
         let world: SIMD3<Float>
         let bearing: SIMD3<Float>?
         let target: Target
-        let label: LayerCaptionView
-        let arrow: LayerPortalArrow?
+        let title: String
+        let paintOrder: Int
+        var label: LayerCaptionView?
+        var arrow: LayerPortalArrow?
         let portal: Bool
         let priority: Float
         var hit = CGRect.null
@@ -94,16 +96,171 @@ final class LayerOverlays: UIView {
     private let artwork = LayerCaptionView.ArtworkCache()
     private var projectedMatrix: simd_float4x4?
     private var settleTimer: Timer?
+    @MainActor private final class CaptionRefresh {
+        private var queued = [LayerOverlays]()
+        private var link: CADisplayLink?
+
+        func schedule(_ overlay: LayerOverlays) {
+            if !queued.contains(where: { $0 === overlay }) { queued.append(overlay) }
+            guard link == nil else { return }
+            let link = CADisplayLink(target: self, selector: #selector(advance))
+            OEMDisplayRefresh.configure(link, for: overlay)
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+
+        @objc private func advance() {
+            var remaining = 2
+            let deadline = CACurrentMediaTime() + 0.001
+            // Share the allowance between the source, staged destination and detached trees.
+            for _ in 0..<queued.count {
+                guard remaining > 0, remaining == 2 || CACurrentMediaTime() < deadline else { break }
+                let overlay = queued.removeFirst()
+                if overlay.advanceCaptions(remaining: &remaining, deadline: deadline) { queued.append(overlay) }
+            }
+            if queued.isEmpty { stop() }
+        }
+
+        func dispose() {
+            let pending = queued
+            stop()
+            for overlay in pending {
+                for view in overlay.retired { view.removeFromSuperview() }
+                overlay.retired.removeAll()
+                if overlay.retiring { overlay.removeFromSuperview() }
+            }
+        }
+
+        private func stop() {
+            link?.invalidate()
+            link = nil
+            queued.removeAll()
+        }
+    }
+
+    private var refresh = CaptionRefresh()
+    private var retiring = false
+    private var parked = false
+    private var visibleCaptionsReady = false
+    private var readiness: CheckedContinuation<Void, Never>?
+    private weak var projectedCamera: LayerCamera?
+    private var baseObstacleCount = 0
+    private var retired = [UIView]()
+    private var needsMarkerBuild = true
+    private var artworkScale: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = false
+        backgroundColor = .clear
+        artwork.didRender = { [weak self] in self?.scheduleCaptionWork() }
+        NotificationCenter.default.addObserver(self, selector: #selector(trimCaptions),
+                                               name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func scheduleCaptionWork() {
+        refresh.schedule(self)
+    }
+
+    private func advanceCaptions(remaining: inout Int, deadline: CFTimeInterval) -> Bool {
+        while remaining > 0, remaining == 2 || CACurrentMediaTime() < deadline, let view = retired.popLast() {
+            view.removeFromSuperview()
+            remaining -= 1
+        }
+        if retiring && retired.isEmpty { removeFromSuperview() }
+        let more = projectedCamera.map {
+            projectCaptions(camera: $0, remaining: &remaining, deadline: deadline)
+        } ?? false
+        return more || !retired.isEmpty
+    }
+
+    func arrivalSurface(frame: CGRect) -> LayerOverlays {
+        let next = LayerOverlays(frame: frame)
+        next.refresh = refresh
+        next.isHidden = true
+        return next
+    }
+
+    // One return surface per canvas. The artwork cache is discarded while parked.
+    func parkForReturn() -> Bool {
+        guard mode == .region, captions.count <= 48, retired.isEmpty,
+              captions.reduce(0, { $0 + ($1.label?.bitmapBytes ?? 0) }) <= 3 * 1024 * 1024 else { return false }
+        parked = true
+        isHidden = true
+        highlight(at: nil)
+        projectedCamera = nil
+        projectedMatrix = nil
+        settleTimer?.invalidate()
+        if settleTimer != nil { settled() }
+        artwork.clear()
+        markers.removeAll()
+        sprites.removeAll()
+        needsMarkerBuild = true
+        return true
+    }
+
+    func resumeReturn(to level: String, map: MapState) -> Bool {
+        guard parked, owner === map, levels == [level] else { return false }
+        parked = false
+        alpha = 1
+        return true
+    }
+
+    func waitForVisibleCaptions() async {
+        if !visibleCaptionsReady && !retiring {
+            await withCheckedContinuation { readiness = $0 }
+        }
+    }
+
+    @objc private func trimCaptions() {
+        if parked {
+            retireFromCanvas()
+            return
+        }
+        artwork.clear()
+        for i in captions.indices where captions[i].hit.isNull && captions[i].label != nil {
+            retire(captions[i])
+            captions[i].label = nil
+            captions[i].arrow = nil
+        }
+        if projectedCamera != nil || !retired.isEmpty { scheduleCaptionWork() }
+    }
+
+    func dispose() {
+        clear()
+        refresh.dispose()
+    }
+
+    private func retire(_ caption: Caption) {
+        for view in [caption.arrow as UIView?, caption.label as UIView?].compactMap({ $0 }) {
+            if !retiring && !view.isHidden { view.isHidden = true }
+            retired.append(view)
+        }
+    }
+
+    func retireFromCanvas() {
+        // Hide atomically and detach the root after its blur and text subviews have drained.
+        parked = false
+        retiring = true
+        isHidden = true
+        clear()
+        if retired.isEmpty { removeFromSuperview() }
+    }
 
     func clear() {
         settleTimer?.invalidate()
         settleTimer = nil
         projectedMatrix = nil
         highlightedIndex = nil
-        for caption in captions {
-            caption.label.removeFromSuperview()
-            caption.arrow?.removeFromSuperview()
-        }
+        projectedCamera = nil
+        visibleCaptionsReady = false
+        readiness?.resume()
+        readiness = nil
+        for caption in captions { retire(caption) }
+        if !retired.isEmpty { scheduleCaptionWork() }
         captions.removeAll()
         markers.removeAll()
         sprites.removeAll()
@@ -117,33 +274,21 @@ final class LayerOverlays: UIView {
         previous = nil
         owner = nil
         artwork.clear()
+        needsMarkerBuild = true
     }
 
     func prepare(input: LayerMetalView, data: LayerGraphics.Prepared, map: MapState, state: LayerOverlayState,
                  atlas: () -> MarkerAtlas) {
-        if mode != input.mode || owner !== map || !levels.elementsEqual(input.scenes.lazy.map(\.level)) {
-            clear()
-            levels = input.scenes.map(\.level)
-            mode = input.mode
-            owner = map
-            if input.mode == .region {
-                itemByID = Dictionary(uniqueKeysWithValues: map.catalog.items.map { ($0.id, $0) })
-                areas = input.scenes.map { area in
-                    let points = map.catalog.points[area.regionKey] ?? []
-                    let anchored = points.indices.filter { area.points[points[$0].id] != nil }
-                    return AreaIndex(tiers: Dictionary(uniqueKeysWithValues: area.floors.map { ($0.id, $0.number) }),
-                                     points: anchored,
-                                     indexByID: Dictionary(uniqueKeysWithValues: anchored.map { (points[$0].id, $0) }))
-                }
-            }
-        }
+        configure(scenes: input.scenes, mode: input.mode, map: map)
+        // A staged surface already has caption hits. Markers first become active at adoption.
+        let arrivalCamera = needsMarkerBuild ? projectedCamera : nil
         let scopeChanged = previous == nil || previous?.tier != state.tier || previous?.slice != state.slice
         let appearanceChanged = previous?.language != state.language || previous?.dark != state.dark
         if scopeChanged || appearanceChanged || previous?.labels != state.labels {
-            prepareCaptions(input: input, data: data, map: map, state: state, reuse: !appearanceChanged)
+            prepareCaptions(scenes: input.scenes, mode: input.mode, data: data, map: map, state: state, reuse: !appearanceChanged)
         }
         if input.mode == .region {
-            if let previous, !scopeChanged, previous.selected == state.selected,
+            if let previous, !needsMarkerBuild, !scopeChanged, previous.selected == state.selected,
                previous.hideCompleted == state.hideCompleted {
                 var changed = previous.collected.symmetricDifference(state.collected)
                 changed.formUnion(previous.highlighted.symmetricDifference(state.highlighted))
@@ -158,46 +303,68 @@ final class LayerOverlays: UIView {
                 prepareMarkers(input: input, frame: data.frame, map: map, state: state, atlas: atlas)
             }
         }
+        needsMarkerBuild = false
         previous = state
+        if let arrivalCamera, !markers.isEmpty {
+            project(camera: arrivalCamera, hud: input.hudObstacles.map { convert($0, from: nil) })
+        }
     }
 
-    private func prepareCaptions(input: LayerMetalView, data: LayerGraphics.Prepared, map: MapState,
+    private func configure(scenes: [LayerSceneData], mode newMode: LayerRenderMode, map: MapState) {
+        if mode != newMode || owner !== map || !levels.elementsEqual(scenes.lazy.map(\.level)) {
+            clear()
+            levels = scenes.map(\.level)
+            mode = newMode
+            owner = map
+            if newMode == .region {
+                itemByID = Dictionary(uniqueKeysWithValues: map.catalog.items.map { ($0.id, $0) })
+                areas = scenes.map { area in
+                    let points = map.catalog.points[area.regionKey] ?? []
+                    let anchored = points.indices.filter { area.points[points[$0].id] != nil }
+                    return AreaIndex(tiers: Dictionary(uniqueKeysWithValues: area.floors.map { ($0.id, $0.number) }),
+                                     points: anchored,
+                                     indexByID: Dictionary(uniqueKeysWithValues: anchored.map { (points[$0].id, $0) }))
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func prepareArrival(scene: LayerSceneData, data: LayerGraphics.Prepared, camera: LayerCamera,
+                        map: MapState, state: LayerOverlayState, hud: [CGRect]) -> Bool {
+        configure(scenes: [scene], mode: .region, map: map)
+        let appearanceChanged = previous?.language != state.language || previous?.dark != state.dark
+        if appearanceChanged || previous?.labels != state.labels || previous?.tier != state.tier || previous?.slice != state.slice {
+            prepareCaptions(scenes: [scene], mode: .region, data: data, map: map, state: state, reuse: !appearanceChanged)
+        }
+        previous = state
+        project(camera: camera, hud: hud)
+        return visibleCaptionsReady
+    }
+
+    private func prepareCaptions(scenes: [LayerSceneData], mode: LayerRenderMode, data: LayerGraphics.Prepared, map: MapState,
                                  state: LayerOverlayState, reuse: Bool) {
         let frame = data.frame
-        let highlighted = highlightedIndex.map { captions[$0].label }
+        let highlighted = highlightedIndex.flatMap { captions[$0].label }
         highlightedIndex = nil
         var remaining = Dictionary(uniqueKeysWithValues: captions.map { ($0.id, $0) })
         captions.removeAll(keepingCapacity: true)
-        var previousView: UIView?
-        func insert(_ view: UIView) {
-            if let previousView { insertSubview(view, aboveSubview: previousView) }
-            else { insertSubview(view, at: 0) }
-            previousView = view
-        }
         func add(_ id: String, _ title: String, at position: SIMD3<Float>, portal: Bool,
                  bearing: SIMD3<Float>? = nil, priority: Float, target: Target) {
             guard !title.isEmpty else { return }
             let old = reuse ? remaining.removeValue(forKey: id) : nil
-            let label = old?.label ?? LayerCaptionView(title: title, portal: portal, language: state.language,
-                dark: state.dark, dial: input.mode == .dial, cache: artwork)
-            let arrow = old?.arrow ?? (portal ? LayerPortalArrow(dark: state.dark) : nil)
-            if old == nil {
-                if let arrow { insert(arrow) }
-                else if settleTimer != nil { label.setMoving(true) }
-                insert(label)
-            }
-            previousView = label
             captions.append(Caption(id: id, world: position, bearing: bearing, target: target,
-                label: label, arrow: arrow, portal: portal, priority: priority, hit: old?.hit ?? .null))
+                title: title, paintOrder: captions.count, label: old?.label, arrow: old?.arrow,
+                portal: portal, priority: priority, hit: old?.hit ?? .null))
         }
         func name(_ names: [String:String]) -> String {
             names[state.language] ?? names["en-US"] ?? names["zh-CN"] ?? ""
         }
-        for (index, area) in input.scenes.enumerated() {
-            if input.mode != .region {
-                let scope = area.framingBounds(mode: input.mode)
+        for (index, area) in scenes.enumerated() {
+            if mode != .region {
+                let scope = area.framingBounds(mode: mode)
                 var anchor = frame.world((scope.min + scope.max) / 2)
-                anchor.y = frame.world(scope.max).y + (input.mode == .dial ? 0 : 55)
+                anchor.y = frame.world(scope.max).y + (mode == .dial ? 0 : 55)
                 add("area/\(index)", name(area.names), at: anchor, portal: true, priority: area.boundsMax.x - area.boundsMin.x, target: .region(area.regionKey, area.subregion, area.level))
                 continue
             }
@@ -252,10 +419,8 @@ final class LayerOverlays: UIView {
                     target: .portal(portal))
             }
         }
-        for stale in remaining.values {
-            stale.label.removeFromSuperview()
-            stale.arrow?.removeFromSuperview()
-        }
+        for stale in remaining.values { retire(stale) }
+        if !retired.isEmpty { scheduleCaptionWork() }
         captions.sort { $0.priority > $1.priority }
         if let highlighted { highlightedIndex = captions.firstIndex { $0.label === highlighted } }
     }
@@ -318,7 +483,7 @@ final class LayerOverlays: UIView {
         // One nonrepeating timer also handles flight, scroll wheels and programmatic moves.
         let deadline = Date(timeIntervalSinceNow: 0.075)
         if let settleTimer { settleTimer.fireDate = deadline; return }
-        for entry in captions where !entry.portal { entry.label.setMoving(true) }
+        for entry in captions where !entry.portal { entry.label?.setMoving(true) }
         let timer = Timer(fireAt: deadline, interval: 0, target: self, selector: #selector(settled), userInfo: nil, repeats: false)
         settleTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -326,7 +491,7 @@ final class LayerOverlays: UIView {
 
     @objc private func settled() {
         settleTimer = nil
-        for entry in captions where !entry.portal { entry.label.setMoving(false) }
+        for entry in captions where !entry.portal { entry.label?.setMoving(false) }
     }
 
     func project(camera: LayerCamera, hud: [CGRect] = []) {
@@ -354,19 +519,83 @@ final class LayerOverlays: UIView {
                 sprites.append(LayerSprite(world: world, rect: SIMD4(-15, -30, 30, 30), slot: selection, opacity: opacity))
             }
         }
+        projectedCamera = camera
+        baseObstacleCount = obstacles.count
+        var remaining = 0
+        if projectCaptions(camera: camera, remaining: &remaining, deadline: 0) { scheduleCaptionWork() }
+    }
+
+    private func install(_ image: LayerCaptionView.Artwork, at index: Int, dark: Bool) -> LayerCaptionView {
+        let entry = captions[index]
+        let label = LayerCaptionView(artwork: image, portal: entry.portal, dark: dark, dial: mode == .dial)
+        let arrow = entry.portal ? LayerPortalArrow(dark: dark) : nil
+        // Projection is priority-ordered; UIKit must retain the original scene paint order.
+        let next = captions.lazy.filter { $0.paintOrder > entry.paintOrder && $0.label != nil }
+            .min { $0.paintOrder < $1.paintOrder }
+        let sibling = (next?.arrow as UIView?) ?? next?.label
+        if let sibling {
+            if let arrow { insertSubview(arrow, belowSubview: sibling) }
+            insertSubview(label, belowSubview: sibling)
+        } else {
+            if let arrow { addSubview(arrow) }
+            addSubview(label)
+        }
+        if !entry.portal && settleTimer != nil { label.setMoving(true) }
+        captions[index].label = label
+        captions[index].arrow = arrow
+        return label
+    }
+
+    private func projectCaptions(camera: LayerCamera, remaining: inout Int, deadline: CFTimeInterval) -> Bool {
+        guard let state = previous else { return false }
+        let viewport = bounds.insetBy(dx: -50, dy: -20)
+        let scale = max(1, traitCollection.displayScale)
+        if scale != artworkScale {
+            if artworkScale > 0 {
+                artwork.clear()
+                for i in captions.indices {
+                    retire(captions[i])
+                    captions[i].label = nil
+                    captions[i].arrow = nil
+                    captions[i].hit = .null
+                }
+                highlightedIndex = nil
+            }
+            artworkScale = scale
+        }
+        obstacles.removeLast(obstacles.count - baseObstacleCount)
         let travel: CGFloat = UIAccessibility.isReduceMotionEnabled ? 0 : 8
+        visibleCaptionsReady = true
+        var more = false
         for i in captions.indices {
             let entry = captions[i]
             guard let point = camera.project(entry.world), viewport.contains(point) else {
                 hideCaption(at: i)
                 continue
             }
-            let size = entry.label.bounds.size
+            let label: LayerCaptionView
+            if let existing = entry.label {
+                label = existing
+            } else {
+                guard let image = artwork.image(title: entry.title, portal: entry.portal, language: state.language, scale: scale) else {
+                    visibleCaptionsReady = false
+                    continue
+                }
+                guard remaining > 0, remaining == 2 || CACurrentMediaTime() < deadline else {
+                    visibleCaptionsReady = false
+                    more = true
+                    continue
+                }
+                label = install(image, at: i, dark: state.dark)
+                remaining -= 1
+            }
+            let arrow = captions[i].arrow
+            let size = label.bounds.size
             var rect = CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height)
             if entry.portal {
                 if let bearing = entry.bearing {
                     let axes = camera.portalAxes(bearing)
-                    if let arrow = entry.arrow {
+                    if let arrow {
                         if arrow.transform != axes { arrow.transform = axes }
                         if arrow.center != point { arrow.center = point }
                     }
@@ -389,9 +618,9 @@ final class LayerOverlays: UIView {
                 obstacles.append(rect)
             }
             // Atlos keeps regional place names at their projected world coordinates.
-            if entry.label.isHidden { entry.label.isHidden = false }
-            if entry.hit != rect { entry.label.frame = rect }
-            if let arrow = entry.arrow {
+            if label.isHidden { label.isHidden = false }
+            if entry.hit != rect { label.frame = rect }
+            if let arrow {
                 if entry.bearing == nil {
                     let center = CGPoint(x: rect.midX, y: rect.minY - 16)
                     if arrow.center != center { arrow.center = center }
@@ -400,11 +629,16 @@ final class LayerOverlays: UIView {
             }
             captions[i].hit = rect
         }
+        if visibleCaptionsReady {
+            readiness?.resume()
+            readiness = nil
+        }
+        return more || !retired.isEmpty
     }
 
     private func hideCaption(at index: Int) {
         let entry = captions[index]
-        if !entry.label.isHidden { entry.label.isHidden = true }
+        if let label = entry.label, !label.isHidden { label.isHidden = true }
         if let arrow = entry.arrow, !arrow.isHidden { arrow.isHidden = true }
         captions[index].hit = .null
     }
@@ -424,12 +658,12 @@ final class LayerOverlays: UIView {
         let next = point.flatMap { captionIndex(at: $0, portal: true) ?? captionIndex(at: $0, portal: false) }
         guard next != highlightedIndex else { return }
         if let old = highlightedIndex {
-            captions[old].label.highlight(false)
+            captions[old].label?.highlight(false)
             captions[old].arrow?.highlight(false)
         }
         highlightedIndex = next
         if let next {
-            captions[next].label.highlight(true)
+            captions[next].label?.highlight(true)
             captions[next].arrow?.highlight(true)
         }
     }

@@ -1215,6 +1215,8 @@ private struct CategoryHeaderTouch: UIViewRepresentable {
                 holdTimer = timer
                 RunLoop.main.add(timer, forMode: .common)
                 let link = CADisplayLink(target: self, selector: #selector(autoscroll(_:)))
+                OEMDisplayRefresh.configure(link, for: scroll)
+                link.isPaused = true
                 displayLink = link
                 link.add(to: .main, forMode: .common)
             case .changed:
@@ -1227,6 +1229,7 @@ private struct CategoryHeaderTouch: UIViewRepresentable {
                     menuOpen = false
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     reportLocation(of: recognizer, in: scroll, force: true)
+                    updateAutoscroll(in: scroll, press: recognizer)
                     return
                 }
                 if let holdTimer, hypot(point.x - startWindowPoint.x, point.y - startWindowPoint.y) > 8 {
@@ -1234,6 +1237,7 @@ private struct CategoryHeaderTouch: UIViewRepresentable {
                     self.holdTimer = nil
                 }
                 reportLocation(of: recognizer, in: scroll)
+                updateAutoscroll(in: scroll, press: recognizer)
             case .ended, .cancelled, .failed:
                 guard displayLink != nil else { return }
                 let wasMenuOpen = menuOpen && recognizer.state == .ended
@@ -1269,26 +1273,34 @@ private struct CategoryHeaderTouch: UIViewRepresentable {
             parent.reorder(.menu)
         }
 
-        @objc private func autoscroll(_ link: CADisplayLink) {
-            guard let scroll, let press else { return }
-            // A stationary hold belongs to the menu, even near a scroll edge.
-            if holdTimer != nil || menuOpen {
-                reportLocation(of: press, in: scroll)
-                return
-            }
+        private func scrollVelocity(in scroll: UIScrollView, press: UILongPressGestureRecognizer) -> CGFloat {
+            guard holdTimer == nil, !menuOpen else { return 0 }
             let edge: CGFloat = 72
             let inset = scroll.adjustedContentInset
             let fingerY = press.location(in: scroll).y - scroll.bounds.minY
             let up = min(1, max(0, (edge - (fingerY - inset.top)) / edge))
             let down = min(1, max(0, (edge - (scroll.bounds.height - inset.bottom - fingerY)) / edge))
-            let elapsed = link.targetTimestamp - link.timestamp
+            let velocity = (down - up) * 480
+            let minY = -inset.top
+            let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + inset.bottom)
+            if velocity < 0 && scroll.contentOffset.y <= minY || velocity > 0 && scroll.contentOffset.y >= maxY { return 0 }
+            return velocity
+        }
+
+        private func updateAutoscroll(in scroll: UIScrollView, press: UILongPressGestureRecognizer) {
+            displayLink?.isPaused = scrollVelocity(in: scroll, press: press) == 0
+        }
+
+        @objc private func autoscroll(_ link: CADisplayLink) {
+            guard let scroll, let press else { link.isPaused = true; return }
+            let velocity = scrollVelocity(in: scroll, press: press)
+            guard velocity != 0 else { link.isPaused = true; return }
+            let inset = scroll.adjustedContentInset
             let minY = -inset.top
             let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + inset.bottom)
             let offset = scroll.contentOffset
-            let y = min(maxY, max(minY, offset.y + (down - up) * 480 * elapsed))
-            if down != up, y != offset.y {
-                scroll.setContentOffset(CGPoint(x: offset.x, y: y), animated: false)
-            }
+            let y = min(maxY, max(minY, offset.y + velocity * (link.targetTimestamp - link.timestamp)))
+            scroll.setContentOffset(CGPoint(x: offset.x, y: y), animated: false)
             reportLocation(of: press, in: scroll)
         }
 

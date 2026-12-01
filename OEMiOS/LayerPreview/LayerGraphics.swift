@@ -9,12 +9,21 @@ enum LayerRenderMode: String, CaseIterable { case region, mesh, dial }
 struct LayerGraphics {
     let device: MTLDevice
     let queue: MTLCommandQueue
-    let surface: MTLRenderPipelineState
-    let picking: MTLRenderPipelineState
-    let additiveDecal: MTLRenderPipelineState
-    let spritePipeline: MTLRenderPipelineState
-    let opaqueDepth: MTLDepthStencilState
-    let transparentDepth: MTLDepthStencilState
+    private struct Pipelines {
+        let surface, additiveDecal, sprite: MTLRenderPipelineState
+        let opaqueDepth, transparentDepth: MTLDepthStencilState
+    }
+
+    private struct PipelineKey: Hashable {
+        let device: ObjectIdentifier
+        let samples: Int
+    }
+
+    private enum Failure: Error { case depthState }
+    private static let pipelineCache = MetalPipelineCache<PipelineKey, Pipelines>()
+    private static let pickingCache = MetalPipelineCache<ObjectIdentifier, MTLRenderPipelineState>()
+    private static let pickingQueue = DispatchQueue(label: "layer.picking-pipeline", qos: .userInitiated)
+    private let pipelines: Pipelines
     let samples: Int
     private let spriteStream = SpriteStream()
     private let pickTargets = PickTargets()
@@ -70,7 +79,8 @@ struct LayerGraphics {
         var animates = false
         var batches: [Batch] = []
         var drawRuns: [Range<Int>] = []
-        var terrain: [Positions] = []
+        var terrainExtent = LayerExtent()
+        var facilities: [LayerFacilityRenderer.Batch] = []
         var landmarks: [SIMD3<Float>] = []
         var portals: [SIMD3<Float>] = []
         var min = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
@@ -106,50 +116,52 @@ struct LayerGraphics {
         guard let queue = device.makeCommandQueue() else { return nil }
         self.queue = queue
         do {
-            let library = try device.makeLibrary(source: Self.shader, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = library.makeFunction(name: "layerVertex")
-            desc.fragmentFunction = library.makeFunction(name: "layerFragment")
-            desc.depthAttachmentPixelFormat = .depth32Float
-            desc.rasterSampleCount = samples
-            let color = desc.colorAttachments[0]!
-            color.pixelFormat = .bgra8Unorm_srgb
-            color.isBlendingEnabled = true
-            color.sourceRGBBlendFactor = .sourceAlpha
-            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            color.sourceAlphaBlendFactor = .one
-            color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            surface = try device.makeRenderPipelineState(descriptor: desc)
-            color.destinationRGBBlendFactor = .one
-            additiveDecal = try device.makeRenderPipelineState(descriptor: desc)
-            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            desc.vertexFunction = library.makeFunction(name: "layerSpriteVertex")
-            desc.fragmentFunction = library.makeFunction(name: "layerSpriteFragment")
-            color.sourceRGBBlendFactor = .one
-            spritePipeline = try device.makeRenderPipelineState(descriptor: desc)
-            desc.vertexFunction = library.makeFunction(name: "layerVertex")
-            desc.fragmentFunction = library.makeFunction(name: "layerHit")
-            desc.rasterSampleCount = 1
-            color.pixelFormat = .rgba32Float
-            color.isBlendingEnabled = false
-            picking = try device.makeRenderPipelineState(descriptor: desc)
+            let key = PipelineKey(device: ObjectIdentifier(device), samples: samples)
+            pipelines = try Self.pipelineCache.value(for: key) {
+                try Self.makePipelines(device: device, samples: samples)
+            }
         } catch {
             NSLog("3D Lite Metal: %@", error.localizedDescription)
             return nil
         }
-        let depth = MTLDepthStencilDescriptor()
-        depth.depthCompareFunction = .lessEqual
-        depth.isDepthWriteEnabled = true
-        guard let opaque = device.makeDepthStencilState(descriptor: depth) else { return nil }
-        opaqueDepth = opaque
-        depth.isDepthWriteEnabled = false
-        guard let transparent = device.makeDepthStencilState(descriptor: depth) else { return nil }
-        transparentDepth = transparent
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm_srgb, width: 1, height: 1, mipmapped: false)
         guard let white = device.makeTexture(descriptor: descriptor) else { return nil }
         var pixel = UInt32.max
         white.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &pixel, bytesPerRow: 4)
         self.white = white
+    }
+
+    private static func makePipelines(device: MTLDevice, samples: Int) throws -> Pipelines {
+        let library = try MetalShaders.library(for: device)
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = library.makeFunction(name: "layerVertex")
+        desc.fragmentFunction = library.makeFunction(name: "layerFragment")
+        desc.depthAttachmentPixelFormat = .depth32Float
+        desc.rasterSampleCount = samples
+        let color = desc.colorAttachments[0]!
+        color.pixelFormat = .bgra8Unorm_srgb
+        color.isBlendingEnabled = true
+        color.sourceRGBBlendFactor = .sourceAlpha
+        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        color.sourceAlphaBlendFactor = .one
+        color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let surface = try device.makeRenderPipelineState(descriptor: desc)
+        color.destinationRGBBlendFactor = .one
+        let additiveDecal = try device.makeRenderPipelineState(descriptor: desc)
+        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        desc.vertexFunction = library.makeFunction(name: "layerSpriteVertex")
+        desc.fragmentFunction = library.makeFunction(name: "layerSpriteFragment")
+        color.sourceRGBBlendFactor = .one
+        let spritePipeline = try device.makeRenderPipelineState(descriptor: desc)
+        let depth = MTLDepthStencilDescriptor()
+        depth.depthCompareFunction = .lessEqual
+        depth.isDepthWriteEnabled = true
+        guard let opaque = device.makeDepthStencilState(descriptor: depth) else { throw Failure.depthState }
+        depth.isDepthWriteEnabled = false
+        guard let transparent = device.makeDepthStencilState(descriptor: depth) else { throw Failure.depthState }
+
+        return Pipelines(surface: surface, additiveDecal: additiveDecal, sprite: spritePipeline,
+                         opaqueDepth: opaque, transparentDepth: transparent)
     }
 
     func prepare(_ scenes: [LayerSceneData], mode: LayerRenderMode) throws -> Prepared? {
@@ -164,6 +176,7 @@ struct LayerGraphics {
         }
         let frame = LayerWorldFrame(minimum: lo, maximum: hi, level: mode == .region ? first.level : "")
         var result = Prepared(frame: frame, elevation: elevation)
+        let projectTerrain = LayerCamera.terrainProjection(level: first.level)
         var textures: [String: MTLTexture] = [:]
         let loader = MTKTextureLoader(device: device)
         func loadTexture(_ path: String?) throws -> MTLTexture? {
@@ -181,6 +194,9 @@ struct LayerGraphics {
             return texture
         }
         for (index, scene) in scenes.enumerated() {
+            if mode != .dial {
+                result.facilities += LayerFacilityRenderer.prepare(scene: scene, device: device, world: frame.world)
+            }
             let tiers = Dictionary(uniqueKeysWithValues: scene.floors.map { ($0.id, $0.number) })
             result.portals += scene.portals.map { frame.world($0.position) }
             result.landmarks += scene.landmarkFitPoints.map(frame.world)
@@ -280,7 +296,9 @@ struct LayerGraphics {
                         let heights = mesh.positions.map(\.y).sorted()
                         percentile = SIMD2(heights[(n-1)/10], heights[(n-1)*9/10])
                     }
-                    if track == nil { result.terrain.append(worldPositions) }
+                    if track == nil {
+                        for point in worldPositions { result.terrainExtent.include(projectTerrain(point)) }
+                    }
                 } else if landmark && track == nil && scene.landmarkFitPoints.isEmpty && result.landmarks.count < 8192 {
                     let step = Swift.max(1, n / 1024)
                     result.landmarks += stride(from: 0, to: n, by: step).map { worldPositions[$0] }
@@ -416,20 +434,21 @@ struct LayerGraphics {
 
     func encode(_ encoder: MTLRenderCommandEncoder, data: Prepared, scenes: [LayerSceneData], projection: simd_float4x4,
                 mode: LayerRenderMode, floor: Int?, showsLandmarks: Bool, normalize: Bool, dark: Bool,
-                elapsed: Float, elevationSlice: Float? = nil, pick: Bool = false, opacity: Float = 1, terrainOnly: Bool = false) {
+                elapsed: Float, elevationSlice: Float? = nil, pickPipeline: MTLRenderPipelineState? = nil, opacity: Float = 1, terrainOnly: Bool = false) {
         guard opacity > 0 else { return }
+        let pick = pickPipeline != nil
         var projection = projection
         var identity = matrix_identity_float4x4
         encoder.setVertexBytes(&projection, length: 64, index: 1)
         encoder.setVertexBytes(&identity, length: 64, index: 2)
         let direction = -SIMD3(projection[0].z, projection[1].z, projection[2].z)
         let view = simd_normalize(direction)
-        encoder.setRenderPipelineState(pick ? picking : surface)
+        encoder.setRenderPipelineState(pickPipeline ?? pipelines.surface)
         var usingDecal = false
         var usingModel = false
         for translucent in [false, true] {
             if pick && translucent { break }
-            encoder.setDepthStencilState(translucent ? transparentDepth : opaqueDepth)
+            encoder.setDepthStencilState(translucent ? pipelines.transparentDepth : pipelines.opaqueDepth)
             for run in data.drawRuns {
                 let index = run.lowerBound, batch = data.batches[index]
                 let mesh = batch.geometry
@@ -492,7 +511,7 @@ struct LayerGraphics {
                     }
                 }
                 if !pick && usingDecal != decalPass {
-                    encoder.setRenderPipelineState(decalPass ? additiveDecal : surface)
+                    encoder.setRenderPipelineState(decalPass ? pipelines.additiveDecal : pipelines.surface)
                     usingDecal = decalPass
                 }
                 // Opaque floors keep writing depth throughout the portal dissolve.
@@ -555,11 +574,42 @@ struct LayerGraphics {
         }
     }
 
-    /// Only the touched pixel is rasterized. Overlapping requests retain independent readback targets.
+    private static func pickingPipeline(for device: MTLDevice) throws -> MTLRenderPipelineState {
+        try pickingCache.value(for: ObjectIdentifier(device)) {
+            let library = try MetalShaders.library(for: device)
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "layerVertex")
+            descriptor.fragmentFunction = library.makeFunction(name: "layerHit")
+            descriptor.colorAttachments[0].pixelFormat = .rgba32Float
+            descriptor.depthAttachmentPixelFormat = .depth32Float
+            return try device.makeRenderPipelineState(descriptor: descriptor)
+        }
+    }
+
+    /// Only a hit test needs the single-sample floating-point pipeline.
     @MainActor func hit(at point: CGPoint, size: CGSize, matrix: simd_float4x4, data: Prepared, scenes: [LayerSceneData],
              mode: LayerRenderMode, floor: Int?, elevationSlice: Float? = nil, completion: @escaping @MainActor (Hit?) -> Void) {
-        guard size.width > 0, size.height > 0, let command = queue.makeCommandBuffer(),
-              let pair = pickTargets.take(device: device) else { completion(nil); return }
+        guard size.width > 0, size.height > 0 else { completion(nil); return }
+        Self.pickingQueue.async { [device] in
+            let result = Result { try Self.pickingPipeline(for: device) }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let pipeline):
+                    self.renderHit(pipeline: pipeline, at: point, size: size, matrix: matrix, data: data, scenes: scenes,
+                                   mode: mode, floor: floor, elevationSlice: elevationSlice, completion: completion)
+                case .failure(let error):
+                    NSLog("3D Lite Metal picking: %@", error.localizedDescription)
+                    completion(nil)
+                }
+            }
+        }
+    }
+
+    /// Overlapping requests retain independent readback targets.
+    @MainActor private func renderHit(pipeline: MTLRenderPipelineState, at point: CGPoint, size: CGSize, matrix: simd_float4x4,
+             data: Prepared, scenes: [LayerSceneData], mode: LayerRenderMode, floor: Int?, elevationSlice: Float?,
+             completion: @escaping @MainActor (Hit?) -> Void) {
+        guard let command = queue.makeCommandBuffer(), let pair = pickTargets.take(device: device) else { completion(nil); return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = pair.color
         pass.colorAttachments[0].loadAction = .clear
@@ -576,7 +626,7 @@ struct LayerGraphics {
         crop.columns.3.x = w - 2 * Float(point.x)
         crop.columns.3.y = 2 * Float(point.y) - h
         encode(encoder, data: data, scenes: scenes, projection: crop * matrix, mode: mode, floor: floor,
-               showsLandmarks: false, normalize: false, dark: false, elapsed: 0, elevationSlice: elevationSlice, pick: true)
+               showsLandmarks: false, normalize: false, dark: false, elapsed: 0, elevationSlice: elevationSlice, pickPipeline: pipeline)
         encoder.endEncoding()
         command.addCompletedHandler { [pickTargets] finished in
             var pixel = SIMD4<Float>.zero
@@ -649,8 +699,8 @@ struct LayerGraphics {
         var viewport = SIMD2<Float>(Float(size.width),Float(size.height))
         var opacity = opacity
         encoder.setFragmentBytes(&opacity, length: MemoryLayout<Float>.size, index: 0)
-        encoder.setRenderPipelineState(spritePipeline)
-        encoder.setDepthStencilState(transparentDepth)
+        encoder.setRenderPipelineState(pipelines.sprite)
+        encoder.setDepthStencilState(pipelines.transparentDepth)
         encoder.setVertexBuffer(table, offset: 0, index: 1)
         encoder.setVertexBytes(&projection, length: MemoryLayout<simd_float4x4>.stride, index: 2)
         encoder.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.stride, index: 3)
@@ -677,120 +727,6 @@ struct LayerGraphics {
         }
     }
 
-    private static let shader = """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct Header { uint4 offsets; float4 textureST, colorA, colorB, surfaceStyle, lightStyle; };
-    struct U { float4 range, tint, options, slice, view; };
-    struct Raster { float4 position [[position]]; float3 world; float elevation; float2 uv; float3 normal; };
-    vertex Raster layerVertex(uint id [[vertex_id]], uint instance [[instance_id]], device const uchar *bytes [[buffer(0)]],
-        constant float4x4 &projection [[buffer(1)]], constant float4x4 *models [[buffer(2)]]) {
-        float4x4 model = models[instance];
-        device const Header &h = *reinterpret_cast<device const Header *>(bytes);
-        float4 p = reinterpret_cast<device const float4 *>(bytes + sizeof(Header))[id];
-        float4 world = model * float4(p.xyz, 1);
-        float3 normal = 0;
-        float2 uv = 0;
-        if (h.offsets.x) normal = reinterpret_cast<device const packed_float3 *>(bytes + h.offsets.x)[id];
-        if (h.offsets.y) uv = reinterpret_cast<device const float2 *>(bytes + h.offsets.y)[id];
-        return {projection * world, world.xyz, p.w, uv * h.textureST.xy + h.textureST.zw, (model * float4(normal,0)).xyz};
-    }
-    struct Sprite { float4 world, rect; uint slot; float opacity; float2 padding; };
-    struct Slot { float4 uv, info; };
-    struct Billboard { float4 position [[position]]; float2 uv; uint slice [[flat]]; float opacity; };
-    vertex Billboard layerSpriteVertex(uint vertexID [[vertex_id]], uint id [[instance_id]],
-        device const Sprite *sprites [[buffer(0)]], device const Slot *table [[buffer(1)]],
-        constant float4x4 &projection [[buffer(2)]], constant float2 &size [[buffer(3)]]) {
-        Sprite s=sprites[id]; Slot slot=table[s.slot];
-        float2 corner=float2(vertexID & 1,vertexID >> 1);
-        float4 clip=projection*s.world;
-        clip.xy+=(s.rect.xy+corner*s.rect.zw)*float2(2,-2)/size*clip.w;
-        clip.z-=clip.w*.00025;
-        return {clip,slot.uv.xy+corner*slot.uv.zw,uint(slot.info.z),s.opacity*slot.info.w};
-    }
-    fragment float4 layerSpriteFragment(Billboard in [[stage_in]], texture2d_array<float> atlas [[texture(0)]],
-                                          constant float& opacity [[buffer(0)]]) {
-        constexpr sampler smp(filter::linear, address::clamp_to_edge);
-        float4 c=atlas.sample(smp,in.uv,in.slice);
-        // The shared 2D atlas stores premultiplied sRGB bytes in an unorm texture.
-        float3 rgb=c.rgb/max(c.a,.0001);
-        c.rgb=select(rgb/12.92,pow((rgb+.055)/1.055,2.4),rgb>.04045)*c.a;
-        return c * (in.opacity * opacity);
-    }
-    bool outsideSlice(Raster in, constant U &u) {
-        bool inside=in.elevation>=u.slice.x && in.elevation<=u.slice.y;
-        return (u.slice.z>0 && !inside) || (u.slice.z<0 && inside);
-    }
-    fragment float4 layerHit(Raster in [[stage_in]], constant U &u [[buffer(1)]]) {
-        if(outsideSlice(in,u)) discard_fragment();
-        return float4(in.world,u.range.w);
-    }
-    float3 linearRGB(float3 s) { return select(s/12.92, pow((s+0.055)/1.055,2.4), s>0.04045); }
-    int bayer2(int2 p) { return ((p.x ^ p.y) << 1) | p.y; }
-
-    fragment float4 layerFragment(Raster in [[stage_in]], constant U &u [[buffer(1)]], device const Header &material [[buffer(2)]], texture2d<float> tex [[texture(0)]], texture2d<float> effects [[texture(1)]]) {
-        if(outsideSlice(in,u)) discard_fragment();
-        if (u.slice.w < .999) {
-            int2 p = int2(in.position.xy) & 3;
-            int rank = 4 * bayer2(p & 1) + bayer2(p >> 1);
-            if (u.slice.w < (float(rank) + .5) / 16.) discard_fragment();
-        }
-        constexpr sampler smp(filter::linear, mip_filter::linear, address::repeat);
-        float3 n=normalize(cross(dfdy(in.world),dfdx(in.world)));
-        if (dot(in.normal,in.normal)>0.0001) n=normalize(in.normal);
-        if (dot(n,u.view.xyz)<0) n=-n;
-        float t=saturate((in.elevation-u.range.x)/max(1.0,u.range.y-u.range.x));
-        float3 middle=linearRGB(float3(86,127,186)/255.0);
-        float3 color=t<=0.52 ? mix(linearRGB(float3(155,114,172)/255.0),middle,smoothstep(0.0,0.52,t))
-            : mix(middle,linearRGB(float3(223,173,101)/255.0),smoothstep(0.52,1.0,t));
-        float4 sample = 1;
-        if (material.offsets.z) {
-            sample = tex.sample(smp,in.uv);
-            if (material.offsets.z == 1) sample = float4(sample.rrr, 1);
-            else if (material.offsets.z == 2) sample = float4(sample.rrr, sample.g);
-        }
-        if(u.options.w>0 && material.lightStyle.w<.5) {
-            float facing=saturate(dot(n,u.view.xyz));
-            float lo=material.lightStyle.x, hi=material.lightStyle.y;
-            float ratio=saturate((facing-lo)/(abs(hi-lo)<.00001 ? .00001 : hi-lo));
-            float rim=ratio*ratio*(3-2*ratio);
-            float3 rgb=mix(material.colorA.rgb,material.colorB.rgb,rim);
-            float alpha=material.lightStyle.z;
-            if(u.options.w==4) {
-                if(sample.a<.05) discard_fragment();
-                float3 content=sample.a*sample.rgb, outline=saturate(sample.a-sample.r);
-                rgb=u.view.w>.5 ? content*material.colorB.rgb+outline*material.colorA.rgb : content*material.colorA.rgb+outline*material.colorB.rgb;
-                if(max(rgb.r,max(rgb.g,rgb.b))<.002) discard_fragment();
-                alpha*=sample.a;
-            } else if (u.options.w==2 || u.options.w==3) {
-                float spacing=max(.3,material.surfaceStyle.x);
-                float phase=abs(fract(in.elevation/spacing+0.5)-0.5)*spacing;
-                float gradient=fwidth(in.elevation);
-                float coverage=(1.-smoothstep(0.,max(.04,gradient),phase))*smoothstep(.008,.14,gradient);
-                float3 ramp=effects.sample(smp,float2(t,.5)).rgb;
-                rgb=rgb*material.surfaceStyle.y+ramp*(material.surfaceStyle.z*coverage);
-            } else {
-                float line=effects.sample(smp,in.position.xy/512.).r;
-                rgb+=.06*rim*line;
-            }
-            return float4(linearRGB(saturate(rgb*material.surfaceStyle.w)),alpha);
-        }
-        if (u.options.x>0.5) color=sample.rgb*linearRGB(u.tint.rgb);
-        else {
-            float g=fwidth(in.elevation);
-            float d=abs(fract(in.elevation/12.0+0.5)-0.5)*12.0;
-            float contour=(1.0-smoothstep(0.0,clamp(g,0.22,1.25),d))*smoothstep(0.06,0.34,g)*(1.0-smoothstep(3.0,8.0,g));
-            color*=u.range.z*(1.0-0.3*contour);
-        }
-        float3 sky=mix(float3(0.91,0.94,1.0),float3(0.41,0.52,0.76),u.options.y);
-        float3 key=mix(float3(1,.94,.85),float3(.64,.74,1),u.options.y);
-        float hemisphere=mix(.20,.34,saturate(n.y*.5+.5));
-        float sun=max(dot(n,normalize(float3(-.55,.67,.46))),0.);
-        float fill=max(dot(n,normalize(float3(.45,.26,-.54))),0.);
-        float3 lit=color*(sky*hemisphere + key*(.75*sun) + float3(.10,.12,.14)*fill);
-        return float4(lit,u.options.z*u.tint.a*sample.a);
-    }
-    """
 }
 
 /// Mechanism meshes are in local game coordinates, while their tracks stay in the scene's display frame.
@@ -926,4 +862,3 @@ extension LayerSceneData {
         return lo.x.isFinite ? LayerBounds(min: lo, max: hi) : fallback
     }
 }
-

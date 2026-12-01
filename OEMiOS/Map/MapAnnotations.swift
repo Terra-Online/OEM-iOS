@@ -292,6 +292,8 @@ struct MapAnnotations: UIViewRepresentable {
         private var accessible: [String: AccessibleMarker] = [:]
         private var disposed = false
         private var frameNeeded = true
+        private var retryOnDisplay = false
+        private var canRetryDrawable = true
         private var fallback = false
         private let surface = CAMetalLayer()
         private lazy var tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
@@ -310,11 +312,19 @@ struct MapAnnotations: UIViewRepresentable {
             tap.cancelsTouchesInView = false
             tap.delegate = self
             addGestureRecognizer(tap)
+            NotificationCenter.default.addObserver(self, selector: #selector(render), name: UIApplication.didBecomeActiveNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(trimLabelBitmaps),
+                                                   name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
             if let device = MTLCreateSystemDefaultDevice() {
                 do {
                     let renderer = try MarkerRenderer(device: device)
                     self.renderer = renderer
                     renderer.ready = { [weak self] in self?.rendererReady() }
+                    renderer.drawableUnavailable = { [weak self] in
+                        guard let self, self.canRetryDrawable else { return }
+                        self.retryOnDisplay = true
+                        self.updateLink(now: CACurrentMediaTime())
+                    }
                     surface.device = device
                     surface.pixelFormat = .bgra8Unorm
                     surface.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -568,6 +578,8 @@ struct MapAnnotations: UIViewRepresentable {
             }
         }
 
+        @objc private func trimLabelBitmaps() { MapLabelArtwork.discardBitmaps() }
+
         private func atlasChanged() {
             updateCullMargin()
             render()
@@ -636,6 +648,7 @@ struct MapAnnotations: UIViewRepresentable {
                     }
                     ancestor = view.superview
                 }
+                render()
                 setNeedsLayout()
             } else {
                 hoverOwner?.removeGestureRecognizer(hover)
@@ -647,7 +660,7 @@ struct MapAnnotations: UIViewRepresentable {
         }
 
         private func updateLink(now: CFTimeInterval) {
-            guard now < motionEnd, window != nil, !disposed else {
+            guard (now < motionEnd || retryOnDisplay), window != nil, !disposed else {
                 link?.invalidate(); link = nil
                 return
             }
@@ -661,6 +674,8 @@ struct MapAnnotations: UIViewRepresentable {
 
         private func tick() {
             let now = CACurrentMediaTime()
+            let retryingStaticFrame = retryOnDisplay && now >= motionEnd
+            retryOnDisplay = false
             if now >= motionEnd {
                 retiring.removeAll(keepingCapacity: true)
                 transitions.removeAll(keepingCapacity: true)
@@ -670,27 +685,46 @@ struct MapAnnotations: UIViewRepresentable {
                 updateLink(now: now)
             }
             render()
+            // If a static frame still has no drawable, wait for new content or reactivation.
+            if retryingStaticFrame { canRetryDrawable = false }
         }
 
-        private func render() {
+        @objc private func render() {
+            canRetryDrawable = true
             guard !disposed, camera != nil, atlas != nil else { return }
             if fallback { setNeedsDisplay(); return }
-            // Camera updates, cluster animation, and atlas callbacks can all
-            // arrive in one display cycle. Present the latest state at layout.
             frameNeeded = true
-            setNeedsLayout()
+            // Begin obtaining the drawable during camera delivery, while UIKit lays out the HUD.
+            // Only resize needs to wait for layoutSubviews to update the Metal surface.
+            if window != nil, bounds.size == camera?.size, surface.frame == bounds, !bounds.isEmpty {
+                drawFrame()
+            } else { setNeedsLayout() }
         }
 
         private func drawFrame() {
-            guard !disposed, let camera, let atlas, !fallback else { return }
+            guard !disposed, let camera, atlas != nil, !fallback else { return }
             guard let renderer, window != nil, bounds.size == camera.size, bounds.width > 0, bounds.height > 0,
                   surface.drawableSize.width > 0, surface.drawableSize.height > 0 else {
                 frameNeeded = true
                 return
             }
             frameNeeded = false
-            renderer.draw(layer: surface, size: camera.size, atlas: atlas) { buffer in
-                visit(camera: camera, atlas: atlas, fast: { buffer.append($0) }, rich: { buffer.append($0) })
+            if retryOnDisplay {
+                retryOnDisplay = false
+                updateLink(now: CACurrentMediaTime())
+            }
+            // Drawable availability can lag the camera. Sample current geometry once it arrives.
+            renderer.requestDrawable(from: surface) { [weak self] drawable in
+                guard let self, !self.disposed, self.window != nil, let camera = self.camera,
+                      self.bounds.size == camera.size, let atlas = self.atlas else { return }
+                guard drawable.texture.width == Int(self.surface.drawableSize.width),
+                      drawable.texture.height == Int(self.surface.drawableSize.height) else {
+                    self.render()
+                    return
+                }
+                renderer.draw(drawable: drawable, size: camera.size, atlas: atlas) { buffer in
+                    self.visit(camera: camera, atlas: atlas, fast: { buffer.append($0) }, rich: { buffer.append($0) })
+                }
             }
         }
 
@@ -704,6 +738,7 @@ struct MapAnnotations: UIViewRepresentable {
                 MapPanProbe.activeMarkers = active
             }
             #endif
+            atlas.beginLabelRequests()
             defer { atlas.flush() }
             let now = CACurrentMediaTime()
             let margin = cullMargin / camera.factor + travel
@@ -721,8 +756,23 @@ struct MapAnnotations: UIViewRepresentable {
                 return x < width && y < height && x + bounds.size.width > 0 && y + bounds.size.height > 0
             }
 
+            var edgeLabels: [(slot: UInt32, distance: CGFloat)] = []
             func drawOverlay(_ overlay: Overlay) {
                 let point = camera.project(overlay.annotation.point)
+                if case .label(let label) = overlay.annotation.content, atlas.slot(overlay.entry.artwork.x).info.w == 0 {
+                    // Width is fixed by MapPlaceLabel. The atlas page bounds any drawable height.
+                    let halfWidth = ceil(label.textWidth / 2 + MapLabelArtwork.padding)
+                    let possible = screen.insetBy(dx: -halfWidth, dy: -MarkerAtlas.maximumLabelHeight / 2)
+                    guard possible.contains(point) else { return }
+                    // A tall label can reach the viewport even while its anchor is outside.
+                    let distance = max(-point.y, point.y - height)
+                    if distance <= 0 {
+                        atlas.requestLabel(overlay.entry.artwork.x)
+                    } else {
+                        edgeLabels.append((overlay.entry.artwork.x, distance))
+                    }
+                    return
+                }
                 guard let bounds = overlay.entry.overlayBounds(point: point, viewport: screen, atlas: atlas) else { return }
                 if let fast {
                     fast(FastMarkerInstance(point: point, bounds: bounds, image: overlay.entry.artwork.x))
@@ -732,6 +782,8 @@ struct MapAnnotations: UIViewRepresentable {
             }
 
             for label in labels { drawOverlay(label) }
+            edgeLabels.sort { $0.distance < $1.distance }
+            for label in edgeLabels { atlas.requestLabel(label.slot) }
             markers.layout.spatialIndex.visit(in: viewport.insetBy(dx: -margin, dy: -margin)) { i in
                 let transition = hasTransitions ? transitions[i] : nil
                 let point = camera.project(transition?.position(now) ?? items[i].point)

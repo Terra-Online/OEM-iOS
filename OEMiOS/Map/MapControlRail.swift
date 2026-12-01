@@ -34,6 +34,7 @@ struct MapControlRail: View {
 private struct ZoomSlider: View {
     @Environment(MapState.self) private var map
     @Binding var scale: CGFloat
+    @GestureState private var dragging = false
     let height: CGFloat
     let maximum: CGFloat
 
@@ -53,12 +54,17 @@ private struct ZoomSlider: View {
             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(OEMPalette.charcoal, lineWidth: 2))
             .shadow(color: .white.opacity(0.6), radius: 2.5)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+            .gesture(DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in
+                active = true
+            }.onChanged { value in
+                if !map.adjustingZoomSlider { map.adjustingZoomSlider = true }
                 let ratio = 1 - min(max(value.location.y / proxy.size.height, 0), 1)
                 scale = 0.25 + ratio * (maximum - 0.25)
             })
         }
         .frame(width: 24, height: height)
+        .onChange(of: dragging) { _, active in if !active { map.adjustingZoomSlider = false } }
+        .onDisappear { map.adjustingZoomSlider = false }
         .accessibilityLabel(map.ui("app.map.zoom"))
         .accessibilityValue("\(Int(progress * 100))%")
         .accessibilityAdjustableAction { direction in
@@ -216,8 +222,7 @@ struct MapModeControls: View {
             else { preview.open(map: map) }
         } else {
             if preview.active { preview.close(returningTo: map) }
-            map.satellite = view == "satellite"
-            map.layer = ""
+            map.selectMapLayer("", satellite: view == "satellite")
         }
     }
 
@@ -226,8 +231,7 @@ struct MapModeControls: View {
             guard let tier = Int(id) else { return }
             preview.selectFloor(tier == 0 ? nil : tier)
         } else {
-            map.satellite = false
-            map.layer = id
+            map.selectMapLayer(id, satellite: false)
         }
     }
 
@@ -889,6 +893,7 @@ private struct MapSegments: UIViewRepresentable {
             presentationFrames = 3
             presentationReadyAfter = CACurrentMediaTime() + 1.0 / 30.0
             let link = CADisplayLink(target: self, selector: #selector(advancePresentation))
+            OEMDisplayRefresh.configure(link, for: self)
             presentationLink = link
             link.add(to: .main, forMode: .common)
         }

@@ -179,10 +179,14 @@ struct MapCoverage {
             }
             // Movement follows the six-tile envelope. Visibility is evaluated
             // once at the displayed position and governs inertia/end-of-input.
-            let target = nearest(center)
+            let coverage = effectiveFraction(at: center)
+            // The envelope projection already established membership for interior positions.
+            // Reuse the integral result for the common legal pan/zoom path.
+            let target = distance == 0 && !outline.isEmpty && coverage + 1e-7 >= targetFraction
+                ? (center, false) : nearest(center)
             return Result(center: center, outerDistance: distance, rest: target.0,
                           distance: hypot(center.x - target.0.x, center.y - target.0.y),
-                          visibleFraction: visibleFraction(at: center), coverageFraction: effectiveFraction(at: center), fallback: target.1)
+                          visibleFraction: visibleFraction(at: center), coverageFraction: coverage, fallback: target.1)
         }
         func rest(_ point: CGPoint) -> CGPoint { nearest(point).0 }
         func nearestHard(_ point: CGPoint) -> CGPoint { rest(point) }
@@ -260,7 +264,7 @@ struct MapCoverage {
 
     /// One map-unit alpha samples, generated from the renderer's native images.
     /// Raw alpha measures real pixels; a second table fills enclosed holes only.
-    final class Visibility {
+    final class Visibility: Sendable {
         private struct Key: Hashable {
             let size: Int
             let digest: SHA256.Digest
@@ -271,19 +275,26 @@ struct MapCoverage {
             init(_ value: Visibility) { self.value = value }
         }
 
-        @MainActor private static var shared: [Key: Entry] = [:]
+        private final class Pool: @unchecked Sendable {
+            let lock = NSLock()
+            var entries: [Key: Entry] = [:]
+        }
+        private static let pool = Pool()
 
-        @MainActor static func shared(data: Data) -> Visibility? {
+        static func shared(data: Data) -> Visibility? {
             let key = Key(size: data.count, digest: SHA256.hash(data: data))
-            if let value = shared[key]?.value { return value }
-            pruneCache()
+            if let existing = pool.lock.withLock({ pool.entries[key]?.value }) { return existing }
             guard let value = Visibility(data: data) else { return nil }
-            shared[key] = Entry(value)
-            return value
+            return pool.lock.withLock {
+                if let existing = pool.entries[key]?.value { return existing }
+                pool.entries = pool.entries.filter { $0.value.value != nil }
+                pool.entries[key] = Entry(value)
+                return value
+            }
         }
 
-        @MainActor fileprivate static func pruneCache() {
-            shared = shared.filter { $0.value.value != nil }
+        fileprivate static func pruneCache() {
+            pool.lock.withLock { pool.entries = pool.entries.filter { $0.value.value != nil } }
         }
 
         let origin: CGPoint
@@ -294,57 +305,125 @@ struct MapCoverage {
         private let filled: [UInt32]
 
         init?(data: Data) {
-            guard data.count >= 24, String(decoding: data.prefix(4), as: UTF8.self) == "VIS1" else { return nil }
-            func integer(_ offset: Int) -> UInt32 { data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) } }
-            let width = Int(integer(12)), height = Int(integer(16))
-            guard width > 0, height > 0, width <= 16000000 / height, integer(20) == Float(1).bitPattern else { return nil }
-            self.width = width; self.height = height
-            let origin = CGPoint(x: Int(Int32(bitPattern: integer(4))), y: Int(Int32(bitPattern: integer(8))))
-            self.origin = origin
-            var offset = data.startIndex + 24
-            func decode() -> [UInt8]? {
-                var values = [UInt8](); values.reserveCapacity(width * height)
-                while values.count < width * height {
-                    guard offset + 3 <= data.endIndex else { return nil }
-                    let count = Int(data[offset]) | Int(data[offset + 1]) << 8
-                    guard count > 0, values.count + count <= width * height else { return nil }
-                    values.append(contentsOf: repeatElement(data[offset + 2], count: count)); offset += 3
-                }
-                return values
+            guard data.count >= 24, data.starts(with: "VIS1".utf8) else { return nil }
+            func word(_ offset: Int) -> UInt32 {
+                data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
             }
-            func prefix(_ values: [UInt8]) -> [UInt32] {
-                var result = [UInt32](repeating: 0, count: (width + 1) * (height + 1))
-                for y in 0..<height {
-                    var sum: UInt32 = 0
-                    for x in 0..<width {
-                        sum += UInt32(values[y * width + x])
-                        result[(y + 1) * (width + 1) + x + 1] = result[y * (width + 1) + x + 1] + sum
+            let width = Int(word(12)), height = Int(word(16))
+            guard width > 0, height > 0, width <= 16_000_000 / height, word(20) == Float(1).bitPattern else { return nil }
+            let origin = CGPoint(x: Int(Int32(bitPattern: word(4))), y: Int(Int32(bitPattern: word(8))))
+            let count = width * height
+            let tables = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> ([UInt32], [UInt32])? in
+                let runs = bytes.bindMemory(to: UInt8.self).baseAddress!
+                var offset = 24
+                // Validate both planes before allocating from the dimensions in the header.
+                func plane() -> Range<Int>? {
+                    let start = offset
+                    var remaining = count
+                    while remaining > 0 {
+                        guard offset <= bytes.count - 3 else { return nil }
+                        let length = Int(runs[offset]) | Int(runs[offset + 1]) << 8
+                        guard length > 0, length <= remaining else { return nil }
+                        remaining -= length
+                        offset += 3
                     }
+                    return start..<offset
                 }
-                return result
+                guard let first = plane(), let second = plane(), offset == bytes.count else { return nil }
+                let raw = Self.integral(runs, plane: first, width: width, height: height)
+                let filled = Self.integral(runs, plane: second, width: width, height: height)
+                return (raw, filled)
             }
-            // The raw samples are only needed to build their integral table.
-            // Release them before allocating the filled samples.
-            do {
-                guard let pixels = decode() else { return nil }
-                raw = prefix(pixels)
-            }
-            guard let holesFilled = decode(), offset == data.endIndex else { return nil }
-            filled = prefix(holesFilled)
-            var seeds: [CGPoint] = []
-            for y in stride(from: 0, to: height, by: 8) {
-                for x in stride(from: 0, to: width, by: 8) {
-                    var mass = 0.0, sx = 0.0, sy = 0.0
-                    for row in y..<min(y + 8, height) {
-                        for column in x..<min(x + 8, width) {
-                            let value = Double(holesFilled[row * width + column])
-                            mass += value; sx += (Double(column) + 0.5) * value; sy += (Double(row) + 0.5) * value
+            guard let tables else { return nil }
+            self.width = width
+            self.height = height
+            self.origin = origin
+            self.raw = tables.0
+            self.filled = tables.1
+            self.seeds = Self.centroids(integral: tables.1, width: width, height: height, origin: origin)
+        }
+
+        /// The plane is validated. Split runs at row boundaries and write the summed-area table directly.
+        private static func integral(_ runs: UnsafePointer<UInt8>, plane: Range<Int>, width: Int, height: Int) -> [UInt32] {
+            let stride = width + 1
+            var table = [UInt32](repeating: 0, count: stride * (height + 1))
+            table.withUnsafeMutableBufferPointer { buffer in
+                var above = buffer.baseAddress! + 1
+                var x = 0, offset = plane.lowerBound
+                var sum: UInt32 = 0
+                while offset < plane.upperBound {
+                    var remaining = Int(runs[offset]) | Int(runs[offset + 1]) << 8
+                    let alpha = UInt32(runs[offset + 2])
+                    offset += 3
+                    while remaining > 0 {
+                        let length = min(remaining, width - x)
+                        let end = x + length
+                        let row = above + stride
+                        if alpha == 0 && sum == 0 {
+                            memcpy(row + x, above + x, length * MemoryLayout<UInt32>.stride)
+                            x = end
+                        } else {
+                            while x < end {
+                                sum += alpha
+                                row[x] = above[x] + sum
+                                x += 1
+                            }
+                        }
+                        remaining -= length
+                        if x == width {
+                            above = row
+                            x = 0
+                            sum = 0
                         }
                     }
-                    if mass > 32 { seeds.append(CGPoint(x: origin.x + sx / mass, y: origin.y + sy / mass)) }
                 }
             }
-            self.seeds = seeds
+            return table
+        }
+
+        private static func centroids(integral: [UInt32], width: Int,
+                                      height: Int, origin: CGPoint) -> [CGPoint] {
+            let stride = width + 1
+            var seeds: [CGPoint] = []
+            integral.withUnsafeBufferPointer { table in
+                var y = 0
+                while y < height {
+                    let bottom = min(height, y + 8)
+                    let topRow = table.baseAddress! + y * stride
+                    let bottomRow = table.baseAddress! + bottom * stride
+                    var x = 0
+                    while x < width {
+                        let right = min(width, x + 8)
+                        let mass = Int(bottomRow[right] - topRow[right]) - Int(bottomRow[x] - topRow[x])
+                        if mass == (right - x) * (bottom - y) * 255 {
+                            seeds.append(CGPoint(x: origin.x + Double(x + right) * 0.5,
+                                                 y: origin.y + Double(y + bottom) * 0.5))
+                        } else if mass > 32 {
+                            // Start with all mass at the last pixel center. Each interior
+                            // edge shifts the mass on its near side one pixel back.
+                            var sx = (2 * right - 1) * mass
+                            let left = Int(bottomRow[x] - topRow[x])
+                            var edge = x + 1
+                            while edge < right {
+                                sx -= 2 * (Int(bottomRow[edge] - topRow[edge]) - left)
+                                edge += 1
+                            }
+                            var sy = (2 * bottom - 1) * mass
+                            let top = Int(topRow[right] - topRow[x])
+                            var row = topRow + stride
+                            for _ in (y + 1)..<bottom {
+                                sy -= 2 * (Int(row[right] - row[x]) - top)
+                                row += stride
+                            }
+                            seeds.append(CGPoint(x: origin.x + Double(sx) / Double(2 * mass),
+                                                 y: origin.y + Double(sy) / Double(2 * mass)))
+                        }
+                        x = right
+                    }
+                    y = bottom
+                }
+            }
+            return seeds
         }
         func contains(_ point: CGPoint) -> Bool {
             let x = Int(floor(point.x - origin.x)), y = Int(floor(point.y - origin.y))
@@ -502,12 +581,16 @@ struct MapCoverage {
         }
         // Open the empty area with a disk, including the exterior beyond the
         // hull. Cropping first would seal the inlet's mouth into an interior hole.
-        var eroded = [Bool](repeating: false, count: covered.count)
-        for cell in covered.indices where !covered[cell] {
-            let x = cell % width, y = cell / width
-            eroded[cell] = !disk.contains { dx, dy in
-                let nx = x + dx, ny = y + dy
-                return nx >= 0 && nx < width && ny >= 0 && ny < height && covered[ny * width + nx]
+        var eroded = [Bool](repeating: true, count: covered.count)
+        for dy in -radius...radius {
+            let reach = Int(sqrt(Double(radius * radius - dy * dy)))
+            for (y, spans) in rows {
+                let rowStart = (y - top + padding + dy) * width
+                for span in spans {
+                    let start = rowStart + Int(span.left) - left + padding - reach
+                    let end = rowStart + Int(span.right) - left + padding + reach
+                    for index in start..<end { eroded[index] = false }
+                }
             }
         }
         var excluded = [Bool](repeating: false, count: hull.count)
@@ -612,38 +695,74 @@ struct MapCoverage {
 
 extension MapCoverage {
     private struct Manifest: Decodable { let regions: [String: Levels] }
-    @MainActor private static var manifests: [String: Manifest] = [:]
-    @MainActor private static var cached: [String: MapCoverage] = [:]
+    private static let clips = manifest(named: "tileCoverage")
+    private static let satellite = manifest(named: "satelliteCoverage")
+    @MainActor private static var cached: [(key: String, coverage: MapCoverage)] = []
+
+    private static func manifest(named name: String) -> Manifest {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "json", subdirectory: "Assets"),
+              let data = try? Data(contentsOf: url),
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else {
+            preconditionFailure("Missing OEM tile coverage; run scripts/sync-oem-resources.mjs")
+        }
+        return manifest
+    }
 
     @MainActor static func releaseCache() {
         cached.removeAll()
-        manifests.removeAll()
         Visibility.pruneCache()
     }
 
     @MainActor static func trimCache(keepingRegion region: String, source: String, layer: String) {
         let key = region + "/" + source + "/" + layer
-        cached = cached.filter { $0.key == key }
+        cached.removeAll { $0.key != key }
         Visibility.pruneCache()
     }
 
-    /// Source is resolved imagery; layer is the native suffix (empty for the main layer).
+    @MainActor static func cachedCoverage(for key: String) -> MapCoverage? {
+        guard let index = cached.firstIndex(where: { $0.key == key }) else { return nil }
+        let entry = cached.remove(at: index)
+        cached.append(entry)
+        return entry.coverage
+    }
+
+    @MainActor private static func remember(_ coverage: MapCoverage, key: String) {
+        cached.removeAll { $0.key == key }
+        if cached.count == 2 { cached.removeFirst() }
+        cached.append((key, coverage))
+    }
+
+    private actor Loader {
+        func prepare(region: String, source: String, layer: String) -> MapCoverage? {
+            guard !Task.isCancelled else { return nil }
+            return MapCoverage.build(region: region, source: source, layer: layer)
+        }
+    }
+    private static let loader = Loader()
+
+    @MainActor static func prepare(region: String, source: String, layer: String) async -> MapCoverage? {
+        let key = region + "/" + source + "/" + layer
+        if let ready = cachedCoverage(for: key) { return ready }
+        guard let result = await loader.prepare(region: region, source: source, layer: layer), !Task.isCancelled else { return nil }
+        remember(result, key: key)
+        return result
+    }
+
     @MainActor static func load(region: String, source: String, layer: String) -> MapCoverage {
-        let scene = region + "/" + source + "/"
-        let key = scene + layer
-        if let coverage = cached[key] { return coverage }
-        if cached.keys.contains(where: { !$0.hasPrefix(scene) }) {
-            cached.removeAll(keepingCapacity: true)
-        }
-        if manifests[source] == nil {
-            let name = source == "satellite" ? "satelliteCoverage" : "tileCoverage"
-            guard let url = Bundle.main.url(forResource: name, withExtension: "json", subdirectory: "Assets"),
-                  let data = try? Data(contentsOf: url), let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else {
-                preconditionFailure("Missing OEM tile coverage; run scripts/sync-oem-resources.mjs")
-            }
-            manifests[source] = manifest
-        }
-        guard let coverage = manifests[source]?.regions[region] else { preconditionFailure("Missing coverage for \(region)/\(source)") }
+        let key = region + "/" + source + "/" + layer
+        if let ready = cachedCoverage(for: key) { return ready }
+        let result = build(region: region, source: source, layer: layer)
+        remember(result, key: key)
+        return result
+    }
+
+    static func zoomAllowance(for region: String) -> CGFloat {
+        region == "Valley_4" || region == "Wuling" ? 1.5 : 1
+    }
+
+    private static func build(region: String, source: String, layer: String) -> MapCoverage {
+        let manifest = source == "satellite" ? satellite : clips
+        guard let coverage = manifest.regions[region] else { preconditionFailure("Missing coverage for \(region)/\(source)") }
         let suffixes = layer.isEmpty ? [""] : ["", layer]
         let maxZoom = coverage.compactMap { key, layers -> Int? in
             guard suffixes.contains(where: { layers[$0]?.values.contains(where: { !$0.isEmpty }) == true }) else { return nil }
@@ -653,13 +772,7 @@ extension MapCoverage {
               let data = try? Data(contentsOf: url), let alpha = Visibility.shared(data: data) else {
             preconditionFailure("Missing OEM image visibility; run scripts/sync-map-visibility.mjs")
         }
-        let result = MapCoverage(coverage: coverage, suffixes: suffixes, maxNativeZoom: maxZoom,
-                                 zoomAllowance: region == "Valley_4" || region == "Wuling" ? 1.5 : 1,
-                                 preserveBays: region == "Wuling", alpha: alpha)
-        // Prefix tables retain pixels for the active scenes, not every floor
-        // the user has ever opened during a session.
-        if cached.count >= 2 { cached.removeAll(keepingCapacity: true) }
-        cached[key] = result
-        return result
+        return MapCoverage(coverage: coverage, suffixes: suffixes, maxNativeZoom: maxZoom,
+                           zoomAllowance: zoomAllowance(for: region), preserveBays: region == "Wuling", alpha: alpha)
     }
 }

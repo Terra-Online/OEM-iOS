@@ -1,4 +1,5 @@
 import MetalKit
+import os
 import SwiftUI
 
 struct LayerMetalView: UIViewRepresentable {
@@ -60,7 +61,58 @@ struct LayerMetalView: UIViewRepresentable {
     static func dismantleUIView(_ view: LayerMetalCanvas, coordinator: ()) { view.dispose() }
 }
 
-@MainActor final class LayerMetalCanvas: MTKView, MTKViewDelegate {
+// A drawable may wait for the compositor. Keep at most one ahead of the display clock.
+private final class LayerDrawableSource: Sendable {
+    private struct State {
+        var generation = 0
+        var requesting = false
+        var ready: CAMetalDrawable?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let queue = DispatchQueue(label: "map.layers.drawable", qos: .userInteractive)
+
+    func request(from layer: CAMetalLayer) {
+        let generation = state.withLock { value -> Int? in
+            guard !value.requesting, value.ready == nil else { return nil }
+            value.requesting = true
+            return value.generation
+        }
+        guard let generation else { return }
+        queue.async { [state] in
+            autoreleasepool {
+                let drawable = layer.nextDrawable()
+                state.withLock { value in
+                    if value.generation == generation { value.ready = drawable }
+                    value.requesting = false
+                }
+            }
+        }
+    }
+
+    func take() -> CAMetalDrawable? {
+        state.withLock { value in
+            let ready = value.ready
+            value.ready = nil
+            return ready
+        }
+    }
+
+    func discard() {
+        state.withLock { value in
+            value.generation &+= 1
+            value.ready = nil
+        }
+    }
+}
+
+@MainActor final class LayerMetalCanvas: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+    private let device: MTLDevice?
+    private let depthFormat = MTLPixelFormat.depth32Float
+    private var depthTarget: MTLTexture?
+    private var multisampleTarget: MTLTexture?
     private var camera = LayerCamera()
     private struct Flight {
         let request: LayerPreviewState.PortalTravel
@@ -75,7 +127,11 @@ struct LayerMetalView: UIViewRepresentable {
     }
     private var flight: Flight?
     private var preparingFlight: Task<Void, Never>?
-    private let overlays = LayerOverlays()
+    private var overlays = LayerOverlays()
+    private var arrivalOverlays: LayerOverlays?
+    private var returnOverlays: LayerOverlays?
+    private var departingOverlays: LayerOverlays?
+    private var arrivalDrawable: CAMetalDrawable?
     private var graphics: LayerGraphics?
     private var startingGraphics: Task<LayerGraphics?, Never>?
     private var startingFacilities: Task<LayerFacilityRenderer?, Never>?
@@ -93,6 +149,10 @@ struct LayerMetalView: UIViewRepresentable {
     private var elapsed: Float = 0
     private var previous: CFTimeInterval?
     private var animated = false
+    private let drawables = LayerDrawableSource()
+    private var frameLink: CADisplayLink?
+    private var needsFrame = true
+    private weak var observedScene: UIWindowScene?
     private var lastMatrix: simd_float4x4?
     private var active = true
     private var annotationState: LayerOverlayState?
@@ -108,23 +168,14 @@ struct LayerMetalView: UIViewRepresentable {
         return created
     }
 
-    override init(frame: CGRect, device: MTLDevice?) {
-        super.init(frame: frame, device: device)
+    init(frame: CGRect, device: MTLDevice?) {
+        self.device = device
+        super.init(frame: frame)
         isOpaque = false
         backgroundColor = .clear
-        layer.isOpaque = false
-        colorPixelFormat = .bgra8Unorm_srgb
-        depthStencilPixelFormat = .depth32Float
-        #if !targetEnvironment(simulator)
-        if device?.supportsFamily(.apple1) == true {
-            depthStencilStorageMode = .memoryless
-            multisampleColorAttachmentStorageMode = .memoryless
-        }
-        #endif
-        isPaused = true
-        enableSetNeedsDisplay = true
-        preferredFramesPerSecond = 60
-        delegate = self
+        metalLayer.isOpaque = false
+        metalLayer.pixelFormat = .bgra8Unorm_srgb
+        metalLayer.device = device
         overlays.isUserInteractionEnabled = false
         overlays.isOpaque = false
         overlays.backgroundColor = .clear
@@ -144,8 +195,43 @@ struct LayerMetalView: UIViewRepresentable {
 
     required init(coder: NSCoder) { fatalError() }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        frameLink?.invalidate()
+        frameLink = nil
+        drawables.discard()
+        previous = nil
+        if let observedScene {
+            NotificationCenter.default.removeObserver(self, name: UIScene.didActivateNotification, object: observedScene)
+        }
+        observedScene = window?.windowScene
+        guard let observedScene else {
+            depthTarget = nil
+            multisampleTarget = nil
+            camera.stopMotion()
+            return
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(sceneActivated),
+                                               name: UIScene.didActivateNotification, object: observedScene)
+        setNeedsLayout()
+        invalidate()
+    }
+
+    @objc private func sceneActivated() {
+        previous = nil
+        invalidate()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        let scale = traitCollection.displayScale
+        let pixels = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        if scale > 0, pixels.width > 0, pixels.height > 0, metalLayer.drawableSize != pixels {
+            metalLayer.contentsScale = scale
+            metalLayer.drawableSize = pixels
+            drawables.discard()
+            invalidate()
+        }
         if overlays.frame != bounds {
             overlays.frame = bounds
             camera.resize(bounds.size)
@@ -153,8 +239,6 @@ struct LayerMetalView: UIViewRepresentable {
             invalidate()
         }
     }
-
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { camera.resize(bounds.size) }
 
     func update(_ input: LayerMetalView, map: MapState, dark: Bool) {
         let old = current
@@ -174,16 +258,25 @@ struct LayerMetalView: UIViewRepresentable {
             if let flight, flight.arrived, input.mode == .region, nextLevels == [flight.request.destination.level] {
                 generation &+= 1
                 saveView()
-                camera.detach()
+                camera.transferInput(to: flight.destination)
                 prepared = flight.data
                 camera = flight.destination
-                attachCamera()
+                if let arrivalOverlays {
+                    arrivalOverlays.frame = bounds
+                    if UIAccessibility.isReduceMotionEnabled {
+                        // Keep the complete source visible until its replacement is scheduled on the GPU.
+                        departingOverlays = overlays
+                    } else {
+                        arrivalOverlays.isHidden = false
+                        parkForReturn(overlays)
+                    }
+                    overlays = arrivalOverlays
+                    self.arrivalOverlays = nil
+                }
                 memoryKey = input.mode.rawValue + "/" + flight.request.destination.level
                 overviewPose = nil
                 elapsed = 0
                 previous = nil
-                facilities?.clear()
-                facilities?.add(scene: flight.request.destination, world: flight.data.frame.world)
                 cancelFlight()
             } else {
                 cancelFlight()
@@ -231,7 +324,7 @@ struct LayerMetalView: UIViewRepresentable {
             startingGraphics = Task.detached(priority: .userInitiated) { LayerGraphics(device: device) }
         }
         if mode != .dial && facilities == nil && startingFacilities == nil {
-            let color = colorPixelFormat, depth = depthStencilPixelFormat
+            let color = metalLayer.pixelFormat, depth = depthFormat
             let samples = graphics?.samples ?? LayerGraphics.sampleCount(for: device)
             startingFacilities = Task.detached(priority: .userInitiated) {
                 try? LayerFacilityRenderer(device: device, colorFormat: color, depthFormat: depth, sampleCount: samples)
@@ -239,17 +332,36 @@ struct LayerMetalView: UIViewRepresentable {
         }
     }
 
+    private func parkForReturn(_ surface: LayerOverlays) {
+        returnOverlays?.retireFromCanvas()
+        if surface.parkForReturn() {
+            returnOverlays = surface
+        } else {
+            surface.retireFromCanvas()
+            returnOverlays = nil
+        }
+    }
+
+    private func discardPendingPresentation() {
+        departingOverlays?.retireFromCanvas()
+        departingOverlays = nil
+        arrivalDrawable = nil
+        overlays.isHidden = false
+    }
+
     private func load(_ input: LayerMetalView) {
+        discardPendingPresentation()
         loading?.cancel()
         loading = nil
         saveView()
         memoryKey = nil
         overviewPose = nil
-        facilities?.clear()
         generation += 1
         let revision = generation
         prepared = nil
         isHidden = true
+        returnOverlays?.retireFromCanvas()
+        returnOverlays = nil
         overlays.clear()
         elapsed = 0
         previous = nil
@@ -274,13 +386,9 @@ struct LayerMetalView: UIViewRepresentable {
                 guard let (engine,data) = result else { return }
                 self.isHidden = false
                 self.graphics = engine
-                self.sampleCount = engine.samples
                 self.prepared = data
-                if mode != .dial {
-                    if let facilityRenderer { self.facilities = facilityRenderer }
-                    for area in scenes { self.facilities?.add(scene: area, world: data.frame.world) }
-                }
-                self.camera.configure(level: scenes[0].level, minimum: data.min, maximum: data.max, terrain: data.terrain,
+                if let facilityRenderer { self.facilities = facilityRenderer }
+                self.camera.configure(level: scenes[0].level, minimum: data.min, maximum: data.max, terrainExtent: data.terrainExtent,
                                       landmarks: data.landmarks, portals: data.portals, overview: mode != .region)
                 self.memoryKey = mode.rawValue + "/" + (mode == .region ? scenes[0].level : scenes[0].regionKey)
                 if let key = self.memoryKey { self.camera.restore(for: key) }
@@ -301,6 +409,8 @@ struct LayerMetalView: UIViewRepresentable {
         preparingFlight = nil
         if flight != nil { camera.setOrbitEnabled(true) }
         flight = nil
+        arrivalOverlays?.retireFromCanvas()
+        arrivalOverlays = nil
         overlays.alpha = 1
         lastMatrix = nil
     }
@@ -313,15 +423,34 @@ struct LayerMetalView: UIViewRepresentable {
         preparingFlight = Task { [weak self] in
             let data = try? await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
             guard !Task.isCancelled, let self, let current, current.travel?.id == request.id else { return }
-            preparingFlight = nil
             guard let data else { current.onArrival(request.id, false); return }
 
             let destination = LayerCamera()
             destination.matchViewport(of: camera)
-            destination.configure(level: request.portal.target, minimum: data.min, maximum: data.max, terrain: data.terrain,
+            destination.configure(level: request.portal.target, minimum: data.min, maximum: data.max, terrainExtent: data.terrainExtent,
                                   landmarks: data.landmarks, portals: data.portals, arrival: data.frame.world(request.portal.arrival))
             destination.restore(for: LayerRenderMode.region.rawValue + "/" + request.portal.target)
             let translation = source.frame.translation(from: data.frame, sourceLevel: request.sourceLevel, portal: request.portal)
+            if let map {
+                let overlay: LayerOverlays
+                if let cached = returnOverlays, cached.resumeReturn(to: request.destination.level, map: map) {
+                    overlay = cached
+                    returnOverlays = nil
+                } else {
+                    overlay = overlays.arrivalSurface(frame: bounds)
+                    addSubview(overlay)
+                }
+                arrivalOverlays = overlay
+                // Normal travel overlaps staging. A motionless cut stays in the source until ready.
+                while let latest = self.current, latest.travel?.id == request.id, !Task.isCancelled {
+                    destination.matchViewport(of: camera)
+                    if refreshArrival(overlay, request: request, data: data, destination: destination, input: latest, map: map) { break }
+                    if !UIAccessibility.isReduceMotionEnabled { break }
+                    await overlay.waitForVisibleCaptions()
+                }
+                guard !Task.isCancelled, self.current?.travel?.id == request.id else { return }
+            }
+            preparingFlight = nil
             let crossing = camera.crossing(to: destination, translation: translation)
             camera.setOrbitEnabled(false)
             flight = Flight(request: request, data: data, destination: destination, camera: LayerCamera(), translation: translation,
@@ -334,6 +463,14 @@ struct LayerMetalView: UIViewRepresentable {
             setAnimation()
             invalidate()
         }
+    }
+
+    private func refreshArrival(_ overlay: LayerOverlays, request: LayerPreviewState.PortalTravel,
+                                data: LayerGraphics.Prepared, destination: LayerCamera, input: LayerMetalView, map: MapState) -> Bool {
+        overlay.frame = bounds
+        let hud = input.hudObstacles.map { overlay.convert($0, from: nil) }
+        return overlay.prepareArrival(scene: request.destination, data: data, camera: destination, map: map,
+                                      state: LayerOverlayState(map: map, input: input, dark: dark, arrival: true), hud: hud)
     }
 
     private func rebuildOverlays() {
@@ -351,12 +488,11 @@ struct LayerMetalView: UIViewRepresentable {
             return
         }
         if overviewPose == nil { overviewPose = camera.snapshot }
-        let batches = data.batches.lazy.filter { !$0.geometry.landmark && $0.tier == tier }
-        // Animated meshes store their original vertices in local coordinates.
-        let positions = batches.flatMap { batch in
-            batch.geometry.positions.lazy.map(data.frame.world)
+        // Both static and animated batches expose the original floor geometry here.
+        let meshes = data.batches.compactMap { batch in
+            !batch.geometry.landmark && batch.tier == tier ? batch.geometry.positions : nil
         }
-        camera.fit(points: positions)
+        camera.fit(floorMeshes: meshes, frame: data.frame)
     }
 
     private func focusCaption(tier: Int?, floorID: Int, place: SIMD3<Float>?) {
@@ -391,19 +527,51 @@ struct LayerMetalView: UIViewRepresentable {
     }
 
     private func invalidate() {
-        guard active else { return }
-        setNeedsDisplay()
+        needsFrame = true
+        guard active, window != nil, !isHidden, prepared != nil else { return }
+        if frameLink?.isPaused != false { drawables.request(from: metalLayer) }
+        if let frameLink {
+            if frameLink.isPaused { frameLink.isPaused = false }
+        } else {
+            let link = CADisplayLink(target: self, selector: #selector(advanceFrame(_:)))
+            OEMDisplayRefresh.configure(link, for: self)
+            frameLink = link
+            link.add(to: .main, forMode: .common)
+        }
+    }
+
+    @objc private func advanceFrame(_ link: CADisplayLink) {
+        guard active, observedScene?.activationState == .foregroundActive, !isHidden, prepared != nil,
+              bounds.width > 0, bounds.height > 0 else {
+            link.isPaused = true
+            drawables.discard()
+            return
+        }
+        guard arrivalDrawable == nil else { return }
+        let timestamp = link.targetTimestamp
+        camera.advance(to: timestamp)
+        if needsFrame || animated || flight != nil {
+            guard let drawable = drawables.take() else {
+                drawables.request(from: metalLayer)
+                return
+            }
+            needsFrame = false
+            draw(drawable: drawable, timestamp: timestamp)
+            drawables.request(from: metalLayer)
+        } else if !camera.isAnimating {
+            // Keep one tick of look-ahead during a gesture, and release it when input stops.
+            link.isPaused = true
+            drawables.discard()
+        }
     }
 
     private func setAnimation() {
         let moving = current?.playsMotion == true && prepared?.animates == true && !UIAccessibility.isReduceMotionEnabled
-        animated = moving
-        let continuous = moving || flight != nil
-        if isPaused == continuous {
-            enableSetNeedsDisplay = !continuous
-            isPaused = !continuous
+        if moving != animated {
+            animated = moving
+            if !moving { previous = nil }
+            invalidate()
         }
-        if !moving { previous = nil }
     }
 
     private func smoothProgress(_ value: Double) -> Float {
@@ -411,16 +579,51 @@ struct LayerMetalView: UIViewRepresentable {
         return t * t * (3 - 2 * t)
     }
 
-    func draw(in view: MTKView) {
-        guard active, !isHidden, prepared != nil, let current, let drawable = currentDrawable, let pass = currentRenderPassDescriptor,
-              let graphics, let command = graphics.queue.makeCommandBuffer() else { return }
+    private func renderPass(for texture: MTLTexture, samples: Int) -> MTLRenderPassDescriptor? {
+        guard let device else { return nil }
+        if depthTarget?.width != texture.width || depthTarget?.height != texture.height || depthTarget?.sampleCount != samples {
+            let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: depthFormat, width: texture.width,
+                                                                   height: texture.height, mipmapped: false)
+            target.textureType = samples > 1 ? .type2DMultisample : .type2D
+            target.sampleCount = samples
+            target.usage = .renderTarget
+            target.storageMode = .private
+            #if !targetEnvironment(simulator)
+            if device.supportsFamily(.apple1) { target.storageMode = .memoryless }
+            #endif
+            guard let depth = device.makeTexture(descriptor: target) else { return nil }
+            target.pixelFormat = texture.pixelFormat
+            let color = samples > 1 ? device.makeTexture(descriptor: target) : nil
+            guard samples == 1 || color != nil else { return nil }
+            depthTarget = depth
+            multisampleTarget = color
+        }
+        let pass = MTLRenderPassDescriptor()
+        let color = pass.colorAttachments[0]!
+        color.texture = multisampleTarget ?? texture
+        color.loadAction = .clear
+        color.storeAction = samples > 1 ? .multisampleResolve : .store
+        if samples > 1 { color.resolveTexture = texture }
+        pass.depthAttachment.texture = depthTarget
+        pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        return pass
+    }
+
+    private func draw(drawable: CAMetalDrawable, timestamp: CFTimeInterval) {
+        guard active, !isHidden, prepared != nil, let current, let graphics else { return }
+        guard let pass = renderPass(for: drawable.texture, samples: graphics.samples),
+              let command = graphics.queue.makeCommandBuffer() else {
+            needsFrame = true
+            return
+        }
         let dial = current.mode == .dial
         pass.colorAttachments[0].clearColor = dial
             ? MTLClearColor(red: 0.0252, green: 0.0331, blue: 0.0382, alpha: 1)
             : MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
-        let now = CACurrentMediaTime()
+        let now = timestamp
         if animated {
             if let previous { elapsed += Float(min(0.1, now - previous)) }
             previous = now
@@ -443,8 +646,17 @@ struct LayerMetalView: UIViewRepresentable {
                             projection: renderCamera.matrix * transform, mode: .region, floor: nil, showsLandmarks: false,
                             normalize: current.normalizeElevation, dark: dark, elapsed: 0, opacity: previewOpacity, terrainOnly: true)
             if time >= flight.duration && !flight.arrived {
-                self.flight?.arrived = true
-                arrived = flight.request.id
+                let ready: Bool
+                if let overlay = arrivalOverlays, let map {
+                    ready = refreshArrival(overlay, request: flight.request, data: flight.data,
+                                           destination: flight.destination, input: current, map: map)
+                } else {
+                    ready = true
+                }
+                if ready {
+                    self.flight?.arrived = true
+                    arrived = flight.request.id
+                }
             }
         }
         overlays.alpha = CGFloat(sourceOpacity)
@@ -453,7 +665,7 @@ struct LayerMetalView: UIViewRepresentable {
                 mode: current.mode, floor: current.floor, showsLandmarks: current.showsLandmarks,
                 normalize: current.normalizeElevation, dark: dark, elapsed: elapsed, elevationSlice: current.elevationSlice, opacity: sourceOpacity)
             if current.mode != .dial {
-                facilities?.draw(encoder: encoder, camera: renderCamera, size: bounds.size, floor: current.floor, dark: dark,
+                facilities?.draw(encoder: encoder, batches: data.facilities, camera: renderCamera, size: bounds.size, floor: current.floor, dark: dark,
                                  hidden: current.hiddenFacilities, opacity: sourceOpacity)
             }
             let projectionChanged = lastMatrix == nil || !simd_equal(lastMatrix!, renderCamera.matrix)
@@ -469,9 +681,35 @@ struct LayerMetalView: UIViewRepresentable {
             }
         }
         encoder.endEncoding()
-        command.present(drawable)
-        command.commit()
+        if departingOverlays != nil {
+            presentArrival(drawable, after: command)
+        } else {
+            command.present(drawable)
+            command.commit()
+        }
         if let arrived { current.onArrival(arrived, true) }
+    }
+
+    private func presentArrival(_ drawable: CAMetalDrawable, after command: MTLCommandBuffer) {
+        let revision = generation
+        arrivalDrawable = drawable
+        command.addScheduledHandler { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.active, self.generation == revision,
+                      let outgoing = self.departingOverlays, let drawable = self.arrivalDrawable else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.metalLayer.presentsWithTransaction = true
+                self.parkForReturn(outgoing)
+                self.overlays.isHidden = false
+                drawable.present()
+                CATransaction.commit()
+                self.metalLayer.presentsWithTransaction = false
+                self.departingOverlays = nil
+                self.arrivalDrawable = nil
+            }
+        }
+        command.commit()
     }
 
     private func hitSurface(_ location: CGPoint, completion: @escaping @MainActor (LayerGraphics.Hit?) -> Void) {
@@ -515,7 +753,7 @@ struct LayerMetalView: UIViewRepresentable {
 
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
         let location = gesture.location(in: self)
-        guard let current else { return }
+        guard let current, departingOverlays == nil else { return }
         if let flight {
             if !flight.arrived, overlays.alpha > 0.01,
                case .portal(let portal) = overlays.target(at: location, terrain: nil, camera: flight.camera) {
@@ -571,10 +809,16 @@ struct LayerMetalView: UIViewRepresentable {
         cancelFlight()
         saveView()
         active = false
+        discardPendingPresentation()
+        frameLink?.invalidate()
+        frameLink = nil
+        drawables.discard()
         generation += 1
         loading?.cancel()
         camera.detach()
-        overlays.clear()
+        returnOverlays?.retireFromCanvas()
+        returnOverlays = nil
+        overlays.dispose()
         atlas?.dispose()
         atlas = nil
         loading = nil
@@ -586,8 +830,7 @@ struct LayerMetalView: UIViewRepresentable {
         startingFacilities = nil
         facilities = nil
         graphics = nil
-        delegate = nil
-        isPaused = true
-        releaseDrawables()
+        multisampleTarget = nil
+        depthTarget = nil
     }
 }

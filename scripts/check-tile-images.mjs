@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = await readFile(path.join(root, 'OEMiOS/Map/MapSurface.swift'), 'utf8');
 const start = source.indexOf('private enum TileImages {');
-const end = source.indexOf('private struct MapBackground:', start);
+const end = source.indexOf('\nstruct MapBackground:', start);
 assert.ok(start >= 0 && end > start, 'Tile image preparation source boundary changed');
 const presentation = await readFile(path.join(root, 'OEMiOS/Map/MapPresentation.swift'), 'utf8');
 const tiles = source.slice(source.indexOf('private struct MapTiles:'), source.indexOf('private struct TilePlane:'));

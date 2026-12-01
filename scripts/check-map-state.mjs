@@ -11,7 +11,7 @@ try {
   const source = (await readFile(path.join(root, 'OEMiOS/Map/MapState.swift'), 'utf8')).split('\nstruct Localization:')[0];
   await writeFile(path.join(dir, 'State.swift'), source + `
 struct MarkerTarget {}
-struct MapCoverage { var maximumScale: CGFloat = 1; static func load(region: String, source: String, layer: String) -> Self { Self() } }
+enum MapCoverage { static func zoomAllowance(for region: String) -> CGFloat { region == "Valley_4" || region == "Wuling" ? 1.5 : 1 } }
 extension MapState { struct Messages { let game: [String:String] = [:] }; var messages: Messages { Messages() } }
 `);
   const binary = path.join(dir, 'check');

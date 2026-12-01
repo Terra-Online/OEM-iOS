@@ -561,26 +561,27 @@ struct PointSearchResults: View {
     @State private var generation = UUID()
     private var requestKey: String { map.query + "|" + map.messages.contentLanguage + "|" + map.region + "|" + (map.currentSubregion ?? "") }
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        LazyVStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(map.ui("search.results", ["count": String(results.count)])).font(OEMType.number(14.4))
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
             }
             ForEach(results) { result in
+                let item = map.itemsByID[result.id]
                 Button {
                     if let id = result.pointID, let point = map.catalog.points.values.joined().first(where: { $0.id == id }) {
                         map.show(point)
                     } else { map.setSelected(result.id, selected: !map.selected.contains(result.id)) }
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
-                        OEMItemImage(name: map.catalog.items.first(where: { $0.id == result.id })?.icon ?? result.id)
+                        OEMItemImage(name: item?.icon ?? result.id)
                             .frame(width: 40, height: 40)
                         VStack(alignment: .leading, spacing: 5) {
                             if result.binderMatched && !result.binder.isEmpty {
                                 Text(highlight(result.binder)).font(OEMType.body(map.language, size: 13)).foregroundStyle(OEMPalette.muted)
                             }
-                            Text(highlight(title(result))).font(OEMType.body(map.language, size: 14.4)).multilineTextAlignment(.leading)
+                            Text(highlight(item.map { map.title($0) } ?? result.title)).font(OEMType.body(map.language, size: 14.4)).multilineTextAlignment(.leading)
                             if !result.snippet.isEmpty {
                                 Text(highlight(result.snippet)).font(OEMType.body(map.language, size: 12)).lineLimit(3).multilineTextAlignment(.leading)
                             } else {
@@ -604,9 +605,6 @@ struct PointSearchResults: View {
         .foregroundStyle(OEMPalette.text)
         .padding(12).background(OEMPalette.panel, in: RoundedRectangle(cornerRadius: 3))
         .task(id: requestKey) { await search() }
-    }
-    private func title(_ result: SearchIndex.Result) -> String {
-        map.catalog.items.first(where: { $0.id == result.id }).map { map.title($0) } ?? result.title
     }
     private func regionName(_ key: String) -> String {
         let code = ["Valley_4": "VL", "Wuling": "WL", "Dijiang": "DJ"][key] ?? key

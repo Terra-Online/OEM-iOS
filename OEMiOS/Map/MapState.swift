@@ -91,7 +91,9 @@ enum AppPanel: String, Identifiable {
             ? "satellite" : "clips"
     }
     var maximumMapScale: CGFloat {
-        MapCoverage.load(region: region, source: tileSource, layer: layer).maximumScale
+        let levels = catalog.regions[region]?.maxZoom[tileSource]
+        let native = max(levels?[""] ?? 0, levels?[layer] ?? 0)
+        return pow(2, CGFloat(native) + MapCoverage.zoomAllowance(for: region)) / 4
     }
     var query = ""
     var theme = "auto" { didSet { persist() } }
@@ -102,7 +104,7 @@ enum AppPanel: String, Identifiable {
     var hideCompleted = false { didSet { persist() } }
     var categoryExpansion: [String: Bool] = [:] { didSet { persist() } }
     var categoryOrder: [String] = [] { didSet { persist() } }
-    struct Viewport: Codable { let scale: Double; let x: Double; let y: Double }
+    struct Viewport: Codable, Equatable { let scale: Double; let x: Double; let y: Double }
     private(set) var viewports: [String: Viewport] = [:]
     var interfaceVisible = true
     var drawerSnap = 0
@@ -128,6 +130,7 @@ enum AppPanel: String, Identifiable {
     var detail: Catalog.Point?
     private(set) var detailNavigationRevision = 0
     let catalog: Catalog
+    let itemsByID: [String: Catalog.Item]
     private let collectibleTypes: Set<String>
     private var persistenceDepth = 0
     private var restoring = true
@@ -158,6 +161,7 @@ enum AppPanel: String, Identifiable {
     init(defaults: UserDefaults = .standard, catalog: Catalog = .bundled) {
         self.defaults = defaults
         self.catalog = catalog
+        itemsByID = Dictionary(catalog.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         collectibleTypes = Set(catalog.items.filter(\.isCollectible).map(\.id))
         defer { restoring = false }
         if let data = defaults.data(forKey: "mapState"), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
@@ -184,9 +188,20 @@ enum AppPanel: String, Identifiable {
         }
     }
 
+    @ObservationIgnored var adjustingZoomSlider = false {
+        didSet {
+            if !adjustingZoomSlider, viewportNeedsSave { persist() }
+        }
+    }
+    @ObservationIgnored private var viewportNeedsSave = false
+
     func saveViewport(scale: Double, offset: CGSize, in owner: String? = nil) {
-        viewports[owner ?? region] = Viewport(scale: scale, x: offset.width, y: offset.height)
-        persist()
+        let key = owner ?? region
+        let next = Viewport(scale: scale, x: offset.width, y: offset.height)
+        guard viewports[key] != next else { return }
+        viewports[key] = next
+        if adjustingZoomSlider { viewportNeedsSave = true }
+        else { persist() }
     }
     var orderedCategories: [Catalog.Category] {
         let order = categoryOrder + catalog.categories.map(\.id).filter { !categoryOrder.contains($0) }
@@ -318,14 +333,25 @@ enum AppPanel: String, Identifiable {
         guard catalog.regions[key] != nil, region != key else { return }
         cameraTarget = nil
         detail = nil
-        region = key
-        layer = ""
-        satellite = false
+        withDeferredPersistence {
+            region = key
+            layer = ""
+            satellite = false
+        }
     }
+
+    func selectMapLayer(_ suffix: String, satellite useSatellite: Bool) {
+        guard satellite != useSatellite || layer != suffix else { return }
+        withDeferredPersistence {
+            satellite = useSatellite
+            layer = suffix
+        }
+    }
+
     func selectSubregion(_ id: String, in key: String) {
         guard let area = catalog.regions[key]?.areas?.first(where: { $0.id == id }) else { return }
         selectRegion(key)
-        currentSubregion = id
+        if currentSubregion != id { currentSubregion = id }
         cameraTarget = CameraTarget(x: area.x, y: area.y, region: key, zoom: 1)
         subregionHighlight = RegionHighlight(id: id, region: key, startedAt: Date())
         cameraRevision += 1
@@ -356,6 +382,7 @@ enum AppPanel: String, Identifiable {
 
     private func persist() {
         guard !restoring, persistenceDepth == 0 else { return }
+        viewportNeedsSave = false
         let saved = Saved(region: region, subregion: currentSubregion, layer: layer, satellite: satellite, selection: selectionOrder,
                           collected: collected, highlighted: highlighted, readArchives: readArchives, archiveProgressOwner: archiveProgressOwner, progressOwner: progressOwner, theme: theme, language: language, hideCompleted: hideCompleted, boundaryEnabled: boundaryEnabled, labelsEnabled: labelsEnabled, clusterEnabled: clusterEnabled, categoryExpansion: categoryExpansion, categoryOrder: categoryOrder, viewports: viewports)
         if let data = try? JSONEncoder().encode(saved) { defaults.set(data, forKey: "mapState") }

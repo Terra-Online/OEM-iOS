@@ -63,7 +63,7 @@ private struct LayerComposition {
     }
 }
 
-private struct LayerExtent {
+struct LayerExtent: Sendable {
     var low = SIMD3<Float>(repeating: .infinity)
     var high = SIMD3<Float>(repeating: -.infinity)
     var valid: Bool { low.x <= high.x }
@@ -98,7 +98,9 @@ private struct LayerExtent {
     func save(for key: String) {
         let storageKey = "layerCamera.v1." + key
         if automatic {
-            UserDefaults.standard.removeObject(forKey: storageKey)
+            if UserDefaults.standard.object(forKey: storageKey) != nil {
+                UserDefaults.standard.removeObject(forKey: storageKey)
+            }
         } else if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: storageKey)
         }
@@ -153,7 +155,7 @@ private struct LayerExtent {
     private var pivotOffset = Point.zero
     private var orbitDelta = SIMD2<Float>.zero
     private var panRemainder = Point.zero
-    private var displayLink: CADisplayLink?
+    private(set) var isAnimating = false
     private var captionMotion: (from: Point, to: Point, fromZoom: Float, toZoom: Float, start: CFTimeInterval)?
     private var lastTick: CFTimeInterval = 0
 
@@ -174,6 +176,24 @@ private struct LayerExtent {
         resize(view.bounds.size)
     }
 
+    // Portal flight already disabled both recognizers. Retarget them on the same canvas.
+    func transferInput(to destination: LayerCamera) {
+        stopMotion()
+        wheel?.removeTarget(self, action: #selector(scroll(_:)))
+        wheel?.addTarget(destination, action: #selector(scroll(_:)))
+        touch?.camera = destination
+        destination.touch = touch
+        destination.wheel = wheel
+        destination.host = host
+        destination.pickPivot = pickPivot
+        destination.changed = changed
+        touch = nil
+        wheel = nil
+        host = nil
+        pickPivot = nil
+        changed = nil
+    }
+
     func detach() {
         stopMotion()
         if let touch { host?.removeGestureRecognizer(touch) }
@@ -192,7 +212,7 @@ private struct LayerExtent {
         }
     }
 
-    func configure(level: String, minimum: Point, maximum: Point, terrain: [LayerGraphics.Positions],
+    func configure(level: String, minimum: Point, maximum: Point, terrainExtent: LayerExtent,
                    landmarks: [Point], portals: [Point], overview: Bool = false, arrival: Point? = nil) {
         defaultArrival = arrival
         self.overview = overview
@@ -204,10 +224,10 @@ private struct LayerExtent {
         surface = LayerExtent()
         reference = LayerExtent()
         portalBounds = LayerExtent()
-        if overview || terrain.allSatisfy({ $0.isEmpty }) {
-            corners { surface.include(coordinates($0)) }
+        if terrainExtent.valid {
+            surface = terrainExtent
         } else {
-            for batch in terrain { for point in batch { surface.include(coordinates(point)) } }
+            corners { surface.include(coordinates($0)) }
         }
         reference = surface
         for point in portals {
@@ -242,17 +262,30 @@ private struct LayerExtent {
 
     private func world(_ p: Point) -> Point { right * p.x + up * p.y + depth * p.z }
 
+    private nonisolated static func angles(for vector: Point) -> (Float, Float) {
+        let direction = simd_normalize(vector)
+        return (atan2(direction.x, direction.z), acos(direction.y))
+    }
+
+    private nonisolated static func axes(azimuth: Float, polar: Float) -> (right: Point, up: Point, depth: Point) {
+        let right = Point(cos(azimuth), 0, -sin(azimuth))
+        let depth = Point(sin(azimuth) * sin(polar), cos(polar), cos(azimuth) * sin(polar))
+        return (right, simd_cross(depth, right), depth)
+    }
+
+    nonisolated static func terrainProjection(level: String) -> (Point) -> Point {
+        let (azimuth, polar) = angles(for: LayerComposition(level: level).direction)
+        let basis = axes(azimuth: azimuth, polar: polar)
+        return { Point(simd_dot($0, basis.right), simd_dot($0, basis.up), simd_dot($0, basis.depth)) }
+    }
+
     private func defaultOrientation() {
-        let direction = simd_normalize(overview ? Point(0.1, 1.13, 0.83) : composition.direction)
-        azimuth = atan2(direction.x, direction.z)
-        polar = acos(direction.y)
+        (azimuth, polar) = Self.angles(for: overview ? Point(0.1, 1.13, 0.83) : composition.direction)
         updateAxes()
     }
 
     private func updateAxes() {
-        right = Point(cos(azimuth), 0, -sin(azimuth))
-        depth = Point(sin(azimuth) * sin(polar), cos(polar), cos(azimuth) * sin(polar))
-        up = simd_cross(depth, right)
+        (right, up, depth) = Self.axes(azimuth: azimuth, polar: polar)
     }
 
     func resize(_ size: CGSize) {
@@ -374,13 +407,33 @@ private struct LayerExtent {
             updateProjection()
         } else {
             captionMotion = (target, destination, zoomScale, goalZoom, CACurrentMediaTime())
-            startDisplayLink()
+            startMotion()
         }
     }
 
     func fit(points: some Sequence<Point>) {
         var bounds = LayerExtent()
         for p in points { bounds.include(coordinates(p)) }
+        fit(bounds)
+    }
+
+    func fit(floorMeshes: [LayerVectors], frame: LayerWorldFrame) {
+        var bounds = LayerExtent()
+        for mesh in floorMeshes {
+            mesh.withFloatStorage { base, stride, offset in
+                var p = base
+                let offset = offset ?? .zero
+                for _ in 0..<mesh.count {
+                    let point = Point(p[0], p[1], p[2]) + offset
+                    bounds.include(coordinates(frame.world(point)))
+                    p += stride
+                }
+            }
+        }
+        fit(bounds)
+    }
+
+    private func fit(_ bounds: LayerExtent) {
         guard bounds.valid else { return }
         stopMotion()
         target = world(bounds.center)
@@ -512,21 +565,22 @@ private struct LayerExtent {
     private func applyInput() {
         if UIAccessibility.isReduceMotionEnabled {
             step(amount: 1)
-        } else if displayLink == nil {
-            startDisplayLink()
+        } else {
+            startMotion()
         }
     }
 
-    private func startDisplayLink() {
+    private func startMotion() {
+        guard !isAnimating else { return }
         lastTick = CACurrentMediaTime()
-        let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
-        displayLink = link
-        link.add(to: .main, forMode: .common)
+        isAnimating = true
+        changed?()
     }
 
-    @objc private func advance(_ link: CADisplayLink) {
+    func advance(to timestamp: CFTimeInterval) {
+        guard isAnimating else { return }
         if let motion = captionMotion {
-            let t = Float(min(1, max(0, (link.targetTimestamp - motion.start) / 0.44)))
+            let t = Float(min(1, max(0, (timestamp - motion.start) / 0.44)))
             let ease = t * t * (3 - 2 * t)
             target = motion.from + (motion.to - motion.from) * ease
             zoomScale = motion.fromZoom + (motion.toZoom - motion.fromZoom) * ease
@@ -534,8 +588,8 @@ private struct LayerExtent {
             if t >= 1 || host?.window == nil { stopMotion() }
             return
         }
-        let elapsed = max(0, min(0.06, link.targetTimestamp - lastTick))
-        lastTick = link.targetTimestamp
+        let elapsed = max(0, min(0.06, timestamp - lastTick))
+        lastTick = timestamp
         // The Web controls consume 24% of the remaining rotation/pan per 60-Hz frame.
         let finished = simd_length_squared(orbitDelta) < 1e-12
             && simd_length_squared(panRemainder) < pow(unitsPerPoint * 0.005, 2)
@@ -563,10 +617,9 @@ private struct LayerExtent {
         orbitSession &+= 1
     }
 
-    fileprivate func stopMotion(keepPivot: Bool = false) {
+    func stopMotion(keepPivot: Bool = false) {
         captionMotion = nil
-        displayLink?.invalidate()
-        displayLink = nil
+        isAnimating = false
         orbitDelta = .zero
         panRemainder = .zero
         if !keepPivot {

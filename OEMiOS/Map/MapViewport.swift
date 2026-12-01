@@ -70,6 +70,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
     @Binding var scale: CGFloat
     @Binding var overdragged: Bool
     let recenterToken: Int
+    let cameraRevision: Int
     @ViewBuilder let content: (MapPresentation) -> Content
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -89,6 +90,9 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
         private var presentation: MapPresentation?
         private var coverage: MapCoverage?
         private var key = ""
+        private var motionCoverageKey: String?
+        private var preparingKey: String?
+        private var coverageTask: Task<Void, Never>?
         private var revision = -1
         private var resetToken: Int?
         private var scaleObservation: ScaleObservation
@@ -209,14 +213,28 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             update(parent)
         }
 
-        func update(_ parent: MapViewport) {
+        func update(_ parent: MapViewport, prepared: (key: String, coverage: MapCoverage)? = nil) {
             guard alive else { return }
             self.parent = parent
             let nextKey = "\(parent.map.region)/\(parent.map.tileSource)/\(parent.map.layer)"
             let regionChanged = key.split(separator: "/").first.map(String.init) != parent.map.region
             let changedCoverage = nextKey != key
+            var nextCoverage: MapCoverage?
+            if changedCoverage {
+                nextCoverage = prepared?.key == nextKey ? prepared?.coverage : MapCoverage.cachedCoverage(for: nextKey)
+                if nextCoverage == nil {
+                    prepareCoverage(key: nextKey)
+                    return
+                }
+            }
+            if preparingKey != nil {
+                coverageTask?.cancel()
+                coverageTask = nil
+                preparingKey = nil
+                canvas.isUserInteractionEnabled = true
+            }
             let reset = resetToken != nil && resetToken != parent.recenterToken
-            let target = revision != parent.map.cameraRevision && parent.map.cameraTarget?.region == parent.map.region
+            let target = revision != parent.cameraRevision && parent.map.cameraTarget?.region == parent.map.region
                 ? parent.map.cameraTarget : nil
             let scale = parent.scale
             let recognizers: [UIGestureRecognizer] = [canvas.pan, canvas.pinch, quick]
@@ -225,13 +243,14 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                 && !recognizers.contains { $0.state == .began || $0.state == .changed }
             let externalScale = scaleObservation.receive(scale, at: CACurrentMediaTime(), acceptsExternal: acceptsExternal)
             resetToken = parent.recenterToken
-            revision = parent.map.cameraRevision
+            revision = parent.cameraRevision
 
-            if changedCoverage {
+            if let nextCoverage {
                 if regionChanged, !isBenchmarking, let owner = key.split(separator: "/").first.map(String.init),
                    let previous = coverage, let metadata = parent.map.catalog.regions[owner], lastSize != .zero {
                     let factor = max(1, min(motion.factor, previous.maximumScale * 4))
-                    let resting = previous.domain(viewport: canvas.bounds.size, factor: factor).rest(center)
+                    let resting = factor == motion.factor ? motion.boundary.rest
+                        : previous.domain(viewport: canvas.bounds.size, factor: factor).rest(center)
                     let savedOffset = CGSize(width: (metadata.initialCenter.lng - resting.x) * factor,
                                              height: (-metadata.initialCenter.lat - resting.y) * factor + canvas.bounds.height * 0.07)
                     let state = parent.map
@@ -242,9 +261,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                 generation += 1
                 stop()
                 key = nextKey
-                coverage = MapCoverage.load(region: parent.map.region,
-                                            source: parent.map.tileSource,
-                                            layer: parent.map.layer)
+                coverage = nextCoverage
                 if regionChanged {
                     if let target = parent.map.cameraTarget, target.region == parent.map.region {
                         pending = .target(target)
@@ -253,7 +270,6 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                     } else { pending = .initial }
                 } else { pending = .camera(center, motion.factor / 4) }
                 animateNavigation = false
-                prepareWorld()
             }
             if reset { stop(); pending = .initial; animateNavigation = false }
             else if let target {
@@ -273,8 +289,27 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             #endif
         }
 
+        private func prepareCoverage(key nextKey: String) {
+            guard preparingKey != nextKey else { return }
+            coverageTask?.cancel()
+            stop()
+            preparingKey = nextKey
+            canvas.isUserInteractionEnabled = false
+            let region = parent.map.region, source = parent.map.tileSource, layer = parent.map.layer
+            coverageTask = Task { [weak self] in
+                guard let ready = await MapCoverage.prepare(region: region, source: source, layer: layer),
+                      !Task.isCancelled, let self, self.alive, self.preparingKey == nextKey else { return }
+                self.coverageTask = nil
+                self.preparingKey = nil
+                self.canvas.isUserInteractionEnabled = true
+                self.update(self.parent, prepared: (nextKey, ready))
+            }
+        }
+
         func dispose() {
             alive = false
+            coverageTask?.cancel()
+            coverageTask = nil
             NotificationCenter.default.removeObserver(self)
             stop()
             #if DEBUG
@@ -288,10 +323,6 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             host.view.removeFromSuperview()
             host.removeFromParent()
         }
-        private func prepareWorld() {
-            guard let coverage else { return }
-            motion.configure(coverage: coverage, size: canvas.bounds.size)
-        }
         private var initialPoint: CGPoint {
             guard let region = parent.map.catalog.regions[parent.map.region] else { return .zero }
             return CGPoint(x: region.initialCenter.lng, y: -region.initialCenter.lat)
@@ -302,9 +333,8 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
         }
 
         private func layout() {
-            guard alive, !applying, canvas.bounds.width > 0, canvas.bounds.height > 0, coverage != nil else { return }
+            guard alive, preparingKey == nil, !applying, canvas.bounds.width > 0, canvas.bounds.height > 0, coverage != nil else { return }
             let resized = lastSize != canvas.bounds.size
-            if resized, let coverage { motion.configure(coverage: coverage, size: canvas.bounds.size) }
             lastSize = canvas.bounds.size
             if let pending {
                 self.pending = nil
@@ -315,7 +345,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                     scale = clampedScale(pow(2, parent.map.catalog.regions[parent.map.region]?.initialZoom ?? 2) / 4)
                     #if DEBUG
                     if let requested = LaunchOptions.value("--gesture-factor=") {
-                        let factor = requested == "max" ? motion.maximumFactor : requested == "initial" ? scale * 4 : CGFloat(Double(requested) ?? 4)
+                        let factor = requested == "max" ? clampedScale(.greatestFiniteMagnitude) * 4 : requested == "initial" ? scale * 4 : CGFloat(Double(requested) ?? 4)
                         let kind = LaunchOptions.value("--gesture-position=") ?? "corner"
                         let point = GesturePose.point(kind, coverage: coverage!)
                         move(to: point, scale: factor / 4)
@@ -342,12 +372,12 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                     destination = point
                 }
                 if animateNavigation { navigate(to: destination, scale: scale) }
-                else { move(to: destination, scale: scale); settle() }
+                else { move(to: destination, scale: scale); saveViewport() }
                 animateNavigation = false
             } else if resized {
                 stop()
                 move(to: center, scale: clampedScale(motion.factor / 4))
-                settle()
+                saveViewport()
             } else { render() }
             #if DEBUG
             startBenchmarkIfRequested()
@@ -358,13 +388,23 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             #if DEBUG
             requestedPoint = point
             #endif
-            motion.set(center: point, factor: clampedScale(scale) * 4)
+            let factor = clampedScale(scale) * 4
+            if let coverage, motionCoverageKey != key || motion.size != canvas.bounds.size {
+                motion.configure(coverage: coverage, size: canvas.bounds.size, position: (point, factor))
+                motionCoverageKey = key
+            } else {
+                motion.set(center: point, factor: factor)
+            }
             render()
         }
         private func navigate(to point: CGPoint, scale: CGFloat) {
             #if DEBUG
             requestedPoint = point
             #endif
+            if let coverage, motionCoverageKey != key || motion.size != canvas.bounds.size {
+                motion.configure(coverage: coverage, size: canvas.bounds.size)
+                motionCoverageKey = key
+            }
             motion.navigate(to: point, factor: clampedScale(scale) * 4, at: CACurrentMediaTime(), animated: !UIAccessibility.isReduceMotionEnabled)
             schedule()
             render()
@@ -589,7 +629,8 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             }
         }
         @objc private func appInactive() {
-            guard alive, pending == nil, lastSize.width > 0, lastSize.height > 0 else { return }
+            parent.map.adjustingZoomSlider = false
+            guard alive, preparingKey == nil, pending == nil, lastSize.width > 0, lastSize.height > 0 else { return }
             stop()
             motion.set(center: motion.boundary.rest, factor: motion.legalFactor)
             render()
@@ -618,8 +659,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             guard motion.animating else { animation?.invalidate(); animation = nil; return }
             guard animation == nil else { return }
             let link = CADisplayLink(target: self, selector: #selector(advance(_:)))
-            let fps = Float(canvas.window?.screen.maximumFramesPerSecond ?? 60)
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
+            OEMDisplayRefresh.configure(link, for: canvas)
             animation = link
             link.add(to: .main, forMode: .common)
         }
@@ -635,7 +675,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             if !motion.animating { schedule(); saveViewport() }
         }
         private func saveViewport() {
-            guard alive, !isBenchmarking else { return }
+            guard alive, preparingKey == nil, !isBenchmarking else { return }
             let factor = motion.factor
             let offset = CGSize(width: (initialPoint.x - center.x) * factor,
                                 height: (initialPoint.y - center.y) * factor + canvas.bounds.height * 0.07)
@@ -653,7 +693,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
         }
         private func publishProbe() {
             #if DEBUG
-            guard LaunchOptions.value("--gesture-region=") != nil else { return }
+            guard !LaunchOptions.panBenchmark, LaunchOptions.value("--gesture-region=") != nil else { return }
             let probes: [[CGFloat]] = [[0.3, 0.5], [0.7, 0.5], [0.5, 0.3], [0.5, 0.7], [0.3, 0.3], [0.7, 0.3], [0.3, 0.7], [0.7, 0.7]]
             let blankPoints = probes.filter { position in
                 let point = mapPoint(at: CGPoint(x: position[0] * canvas.bounds.width, y: position[1] * canvas.bounds.height))
@@ -725,16 +765,27 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                 self.benchmarkActive = true
                 self.move(to: original, scale: factor / 4)
                 let selectionCount = LaunchOptions.benchmarkSelectAll ? Set(map.points.map(\.type)).count : map.selected.count
+                var flingVelocity = CGPoint(x: 800, y: 600)
                 self.panBenchmark = PanBenchmark(info: ["key": self.key, "region": map.region,
-                    "mode": zoomRange == nil ? "unified" : "zoom", "factor": factor,
+                    "mode": LaunchOptions.inertiaBenchmark ? "inertia" : (zoomRange == nil ? "unified" : "zoom"), "factor": factor,
                     "center": [original.x, original.y], "viewport": [self.canvas.bounds.width, self.canvas.bounds.height],
                     "selectionCount": selectionCount, "selectAll": LaunchOptions.benchmarkSelectAll,
                     "unclustered": LaunchOptions.benchmarkUnclustered || !map.clusterEnabled], size: self.canvas.bounds.size,
                     factor: factor, zoomRange: zoomRange,
                     step: { [weak self] delta, zoom in
                         guard let self else { return nil }
-                        self.motion.set(center: CGPoint(x: original.x + delta.x / zoom, y: original.y + delta.y / zoom),
-                                        factor: zoom, resting: false)
+                        if LaunchOptions.inertiaBenchmark {
+                            let now = CACurrentMediaTime()
+                            if !self.motion.animating {
+                                self.motion.begin(.dragging)
+                                self.motion.end(velocity: flingVelocity, inertia: true, at: now)
+                                flingVelocity = CGPoint(x: -flingVelocity.x, y: -flingVelocity.y)
+                            }
+                            self.motion.advance(at: now)
+                        } else {
+                            self.motion.set(center: CGPoint(x: original.x + delta.x / zoom, y: original.y + delta.y / zoom),
+                                            factor: zoom, resting: false)
+                        }
                         self.render()
                         return CGPoint(x: self.center.x * factor, y: self.center.y * factor)
                     }, reset: { [weak self] in self?.move(to: original, scale: (zoomRange?.lowerBound ?? factor) / 4) },
@@ -743,7 +794,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
                         if self.alive { self.move(to: original, scale: originalFactor / 4) }
                         self.finishBenchmarkRegion()
                     })
-                self.panBenchmark?.start(maximumFPS: self.canvas.window?.screen.maximumFramesPerSecond ?? 60)
+                self.panBenchmark?.start(maximumFPS: OEMDisplayRefresh.maximum(for: self.canvas))
             }
         }
         private func finishBenchmarkRegion() {
@@ -758,7 +809,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             let started = MapPanProbe.isActive ? CACurrentMediaTime() : nil
             defer { if let started { MapPanProbe.record("render", seconds: CACurrentMediaTime() - started) } }
             #endif
-            guard alive, canvas.bounds.width > 0, canvas.bounds.height > 0 else { return }
+            guard alive, preparingKey == nil, canvas.bounds.width > 0, canvas.bounds.height > 0 else { return }
             let factor = motion.factor
             let resting = motion.boundary.rest
             let overdragged = max(abs(center.x - resting.x), abs(center.y - resting.y)) * factor > 1
@@ -837,6 +888,7 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
         var markerQuickZoom: UIGestureRecognizer? { quickZoomRecognizer }
         private weak var registeredPager: PagerScrollView?
         private let contact = Contact()
+        private var disableRefreshPreference: (() -> Void)?
         var contactCount: Int { contact.active.count }
         var contactSpan: CGFloat { contact.span }
         var contactTime: Double { max(contact.lastTime, contact.touches.map(\.timestamp).max() ?? 0) }
@@ -864,7 +916,19 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
         }
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            disableRefreshPreference?()
+            disableRefreshPreference = nil
             guard window != nil else { return }
+            #if !targetEnvironment(macCatalyst)
+            if #available(iOS 18.0, *) {
+                // Also covers event-driven gestures and HUD updates without waking an idle map.
+                let link = UIUpdateLink(view: self)
+                let rate = Float(OEMDisplayRefresh.maximum(for: self))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, rate), maximum: rate, preferred: rate)
+                link.isEnabled = true
+                disableRefreshPreference = { link.isEnabled = false }
+            }
+            #endif
             var ancestor = superview
             while let view = ancestor {
                 if let pager = view as? PagerScrollView {

@@ -38,7 +38,7 @@ struct MapPlaceLabel: View {
             : OEMType.mapSiteText(value, size: 15, locale: artwork.language)
         let text = Text(content).tracking(isSub ? -0.2 : -0.5)
             .multilineTextAlignment(.center)
-            .frame(width: isSub ? 153.6 : 140.8)
+            .frame(width: artwork.textWidth)
         let color = artwork.dark
             ? Color(red: 245 / 255, green: 240 / 255, blue: 235 / 255)
             : Color(red: 242 / 255, green: 242 / 255, blue: 235 / 255)
@@ -89,7 +89,6 @@ struct MapOverlayGeometry: View {
         private var boundaryShapes: [(CGPath, CAShapeLayer)] = []
         private var enabled = false
         private var highlight: MapState.RegionHighlight?
-        private var camera = MapCamera(size: .zero, origin: .zero, factor: 1)
         private var highlightedPath: CGPath?
         private let boundaries = CALayer()
         private let fill = CAShapeLayer()
@@ -157,7 +156,6 @@ struct MapOverlayGeometry: View {
             let started = MapPanProbe.isActive ? CACurrentMediaTime() : 0
             defer { if started > 0 { MapPanProbe.record("overlays.geometry", seconds: CACurrentMediaTime() - started) } }
             #endif
-            self.camera = camera
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
@@ -175,15 +173,18 @@ struct MapOverlayGeometry: View {
             highlightedPath = highlight.flatMap { paths[$0.id]?.copy(using: &transform) }
             fill.path = highlightedPath
             stroke.path = highlightedPath
-            renderHighlight()
+            renderHighlight(elapsed: highlightElapsed)
         }
 
-        private func renderHighlight() {
-            guard let highlight, let path = highlightedPath else {
+        private var highlightElapsed: TimeInterval {
+            highlight.map { Date().timeIntervalSince($0.startedAt) } ?? .infinity
+        }
+
+        private func renderHighlight(elapsed: TimeInterval) {
+            guard elapsed < 1.9, let path = highlightedPath else {
                 fill.isHidden = true; stroke.isHidden = true
                 return
             }
-            let elapsed = Date().timeIntervalSince(highlight.startedAt)
             let progress = min(1, max(0, elapsed / 1.5))
             let bounds = path.boundingBoxOfPath
             let leading = max(0, progress * 2 - 1) * 1.25
@@ -206,18 +207,27 @@ struct MapOverlayGeometry: View {
         }
 
         private func startTimeline() {
-            guard highlight != nil, window != nil else { link?.invalidate(); link = nil; return }
+            guard highlightedPath != nil, highlightElapsed < 1.9, window != nil else {
+                link?.invalidate()
+                link = nil
+                return
+            }
             guard link == nil else { return }
             let link = CADisplayLink(target: self, selector: #selector(tick))
+            OEMDisplayRefresh.configure(link, for: self)
             self.link = link
             link.add(to: .main, forMode: .common)
         }
         @objc private func tick() {
+            let elapsed = highlightElapsed
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            renderHighlight()
+            renderHighlight(elapsed: elapsed)
             CATransaction.commit()
-            if highlight.map({ Date().timeIntervalSince($0.startedAt) >= 2.5 }) != false { link?.invalidate(); link = nil }
+            if elapsed >= 1.9 {
+                link?.invalidate()
+                link = nil
+            }
         }
         override func didMoveToWindow() { super.didMoveToWindow(); startTimeline() }
         func dispose() {

@@ -28,13 +28,32 @@ struct MapLabelArtwork: Hashable, Sendable {
     let isSub: Bool
     var style: Style { Style(language: language, rightToLeft: rightToLeft, dark: dark) }
 
+    var textWidth: CGFloat { isSub ? 153.6 : 140.8 }
+    static let padding: CGFloat = 12
+
+    @MainActor private static let bitmaps: NSCache<NSArray, CGImage> = {
+        let cache = NSCache<NSArray, CGImage>()
+        cache.countLimit = 160
+        cache.totalCostLimit = 12 * 1024 * 1024
+        return cache
+    }()
+
+    @MainActor static func discardBitmaps() { bitmaps.removeAllObjects() }
+
+    private var cacheKey: NSArray { [title, language, rightToLeft, dark, isSub] as NSArray }
+    @MainActor var cachedBitmap: CGImage? { Self.bitmaps.object(forKey: cacheKey) }
+
     @MainActor func bitmap() -> CGImage? {
+        let key = cacheKey
+        if let cached = Self.bitmaps.object(forKey: key) { return cached }
         let renderer = ImageRenderer(content: MapPlaceLabel(artwork: self)
-            .padding(12)
+            .padding(Self.padding)
             .environment(\.locale, Locale(identifier: language))
             .environment(\.layoutDirection, rightToLeft ? .rightToLeft : .leftToRight))
         renderer.scale = MarkerAtlas.scale
-        return renderer.cgImage
+        guard let bitmap = renderer.cgImage else { return nil }
+        Self.bitmaps.setObject(bitmap, forKey: key, cost: bitmap.bytesPerRow * bitmap.height)
+        return bitmap
     }
 }
 
@@ -97,6 +116,7 @@ private func markerColor(_ rgb: UInt32, alpha: CGFloat = 1) -> UIColor {
     nonisolated static let scale: CGFloat = 2
     nonisolated static let pinBounds = CGRect(x: -23, y: -39, width: 46, height: 52)
     nonisolated static var compositeCapacity: Int { Worker.pinCapacity }
+    nonisolated static var maximumLabelHeight: CGFloat { CGFloat(Worker.side - 2) / scale }
     private static let limit = 4096
     private static let rasterQueue = DispatchQueue(label: "map.marker-atlas", qos: .userInitiated)
     private let worker: Worker
@@ -106,8 +126,10 @@ private func markerColor(_ rgb: UInt32, alpha: CGFloat = 1) -> UIColor {
     private var slots: [Slot] = [Slot()]
     private var compositeSlots = 0
     private var images: [UInt32: CGImage] = [:]
-    private var labels: Task<Void, Never>?
+    private var labelLink: CADisplayLink?
+    private var deferredLabels: [UInt32: MapLabelArtwork] = [:]
     private var pendingLabels: [(UInt32, MapLabelArtwork)] = []
+    private var cachedUploads: [(UInt32, CGImage)] = []
     private var disposed = false
     private let changed: () -> Void
     private(set) var table: MTLBuffer?
@@ -136,13 +158,27 @@ private func markerColor(_ rgb: UInt32, alpha: CGFloat = 1) -> UIColor {
         let index = UInt32(slots.count)
         keys[key] = index
         slots.append(Slot())
-        if case .label(let label) = key { pendingLabels.append((index, label)) }
+        if case .label(let label) = key { deferredLabels[index] = label }
         else { requests.append((index, key)) }
         return index
     }
 
     func slot(_ index: UInt32) -> Slot { slots[Int(index)] }
     func image(_ index: UInt32) -> CGImage? { images[index] }
+
+    func beginLabelRequests() {
+        for (slot, label) in pendingLabels { deferredLabels[slot] = label }
+        pendingLabels.removeAll(keepingCapacity: true)
+    }
+
+    func requestLabel(_ slot: UInt32) {
+        guard let label = deferredLabels.removeValue(forKey: slot) else { return }
+        if let image = label.cachedBitmap {
+            cachedUploads.append((slot, image))
+        } else {
+            pendingLabels.append((slot, label))
+        }
+    }
 
     func flush() {
         if !requests.isEmpty {
@@ -161,20 +197,30 @@ private func markerColor(_ rgb: UInt32, alpha: CGFloat = 1) -> UIColor {
                 enqueue { $0.rasterize(composites, composite: true) }
             }
         }
-        guard labels == nil, !pendingLabels.isEmpty else { return }
-        labels = Task { [weak self] in
-            while !Task.isCancelled, let self, !self.pendingLabels.isEmpty {
-                // Preserve the existing localized SwiftUI font selection and halo
-                // in one raster per title. Yield between small batches.
-                let count = min(3, self.pendingLabels.count)
-                let jobs = self.pendingLabels.prefix(count).compactMap { index, label in
-                    label.bitmap().map { (index, $0) }
-                }
-                self.pendingLabels.removeFirst(count)
-                self.enqueue { $0.upload(jobs) }
-                await Task.yield()
-            }
-            self?.labels = nil
+        if !cachedUploads.isEmpty {
+            let uploads = cachedUploads
+            cachedUploads.removeAll(keepingCapacity: true)
+            enqueue { $0.upload(uploads) }
+        }
+        guard labelLink == nil, !pendingLabels.isEmpty else { return }
+        let link = CADisplayLink(target: self, selector: #selector(rasterizeLabels))
+        link.add(to: .main, forMode: .common)
+        labelLink = link
+    }
+
+    @objc private func rasterizeLabels() {
+        let deadline = CACurrentMediaTime() + 0.001
+        var jobs: [(UInt32, CGImage)] = []
+        for _ in 0..<min(8, pendingLabels.count) {
+            let (index, label) = pendingLabels.removeFirst()
+            if let image = label.bitmap() { jobs.append((index, image)) }
+            if CACurrentMediaTime() >= deadline { break }
+        }
+        let uploads = jobs
+        if !uploads.isEmpty { enqueue { $0.upload(uploads) } }
+        if pendingLabels.isEmpty {
+            labelLink?.invalidate()
+            labelLink = nil
         }
     }
 
@@ -208,9 +254,11 @@ private func markerColor(_ rgb: UInt32, alpha: CGFloat = 1) -> UIColor {
     func dispose() {
         disposed = true
         worker.cancel()
-        labels?.cancel()
-        labels = nil
+        labelLink?.invalidate()
+        labelLink = nil
+        deferredLabels.removeAll()
         pendingLabels.removeAll()
+        cachedUploads.removeAll()
         requests.removeAll()
         keys.removeAll()
         images.removeAll()
@@ -221,7 +269,7 @@ private func markerColor(_ rgb: UInt32, alpha: CGFloat = 1) -> UIColor {
     // Rasterization and packing are serialized here. GPU copies share the
     // renderer's queue, so a frame cannot sample a partially uploaded slot.
     private final class Worker: @unchecked Sendable {
-        private static let side = 2048
+        static let side = 2048
         private static let pages = 2
         // Workers serialize uploads and texture growth on the same Metal queue.
         private(set) var texture: MTLTexture?

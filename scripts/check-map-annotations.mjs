@@ -108,6 +108,45 @@ private func reference(_ points: [Catalog.Point], scale: Double) -> [[String]] {
         precondition(slots.allSatisfy { atlas.slot($0).info.w > 0 })
     }
 
+    @MainActor private static func checkLabelRequests() {
+        let atlas = MarkerAtlas(device: nil, queue: nil, changed: {})
+        defer { atlas.dispose() }
+        func label(_ title: String) -> UInt32 {
+            atlas.register(.label(MapLabelArtwork(title: title, language: "en", rightToLeft: false,
+                                                   dark: false, isSub: true)))
+        }
+        let old = label("Previous viewport"), current = label("Current viewport")
+        atlas.requestLabel(old)
+        atlas.flush()
+        atlas.beginLabelRequests()
+        atlas.flush()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        atlas.requestLabel(current)
+        atlas.flush()
+        waitForAtlas(atlas, slots: [current])
+        precondition(atlas.slot(old).info.w == 0, "An unseen label must wait for a new request")
+        atlas.requestLabel(old)
+        atlas.flush()
+        waitForAtlas(atlas, slots: [old])
+
+        let artwork = MapLabelArtwork(title: "Current viewport", language: "en", rightToLeft: false,
+                                      dark: false, isSub: true)
+        precondition(artwork.cachedBitmap != nil)
+        var uploads = 0
+        let revisit = MarkerAtlas(device: nil, queue: nil, changed: { uploads += 1 })
+        defer { revisit.dispose() }
+        let first = revisit.register(.label(artwork))
+        let second = revisit.register(.label(MapLabelArtwork(title: "Previous viewport", language: "en",
+                                                              rightToLeft: false, dark: false, isSub: true)))
+        revisit.requestLabel(first)
+        revisit.requestLabel(second)
+        revisit.flush()
+        waitForAtlas(revisit, slots: [first, second])
+        precondition(uploads == 1, "Cached labels should share one upload on region reentry")
+        MapLabelArtwork.discardBitmaps()
+        precondition(artwork.cachedBitmap == nil && revisit.slot(first).info.w == 1)
+    }
+
     @MainActor private static func checkGPU(device: MTLDevice) throws {
         let renderer = try MarkerRenderer(device: device)
         let atlas = MarkerAtlas(device: device, queue: renderer.queue, changed: {})
@@ -371,6 +410,7 @@ private func reference(_ points: [Catalog.Point], scale: Double) -> [[String]] {
 
     @MainActor static func main() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { preconditionFailure("Metal device required for pixel checks") }
+        checkLabelRequests()
         try checkGPU(device: device)
 
         let expected: [(Int, UInt32, UInt32)] = [
@@ -484,11 +524,16 @@ private func reference(_ points: [Catalog.Point], scale: Double) -> [[String]] {
 `);
   const sdk = execFileSync('xcrun', ['--sdk', 'macosx', '--show-sdk-path'], { encoding: 'utf8' }).trim();
   const architecture = execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim();
+  const air = path.join(directory, 'MarkerRenderer.air');
+  execFileSync('xcrun', ['--sdk', 'macosx', 'metal', '-c', path.join(root, 'OEMiOS/Map/MarkerRenderer.metal'),
+    '-o', air], { stdio: 'inherit' });
+  execFileSync('xcrun', ['--sdk', 'macosx', 'metallib', air, '-o', path.join(directory, 'default.metallib')],
+    { stdio: 'inherit' });
   execFileSync('xcrun', ['swiftc', '-parse-as-library', '-target', `${architecture}-apple-ios17.0-macabi`, '-sdk', sdk,
     '-F', path.join(sdk, 'System/iOSSupport/System/Library/Frameworks'),
     '-Xlinker', '-rpath', '-Xlinker', '/System/iOSSupport/System/Library/Frameworks',
     ...['MapPresentation', 'MapAnnotations', 'MarkerAtlas', 'MarkerRenderer', 'MarkerMotion', 'MarkerSpatialIndex'].map(map),
-    file, '-o', executable], { stdio: 'inherit' });
+    path.join(root, 'OEMiOS/Shared/MetalShaders.swift'), file, '-o', executable], { stdio: 'inherit' });
   execFileSync(executable, [], { stdio: 'inherit' });
 } finally {
   await rm(directory, { recursive: true, force: true });

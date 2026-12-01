@@ -52,12 +52,13 @@ final class LayerPortalArrow: UIView {
 final class LayerCaptionView: UIView {
     private let glyphs = UIImageView()
     private var shadows: UIView?
+    let bitmapBytes: Int
     private var highlighted = false
     private var moving = false
     private let idleColor: UIColor
     private let accentColor: UIColor
 
-    fileprivate final class Artwork {
+    final class Artwork: @unchecked Sendable {
         let box: CGSize
         let image: UIImage
         let spokenTitle: String
@@ -72,19 +73,28 @@ final class LayerCaptionView: UIView {
     @MainActor final class ArtworkCache {
         private let images = NSCache<NSString, Artwork>()
         private var fonts = [String: UIFont]()
-        private let format = UIGraphicsImageRendererFormat.default()
+        private let renderQueue = OperationQueue()
+        private var pending = Set<String>()
+        private var generation = 0
+        var didRender: (() -> Void)?
         init() {
+            renderQueue.maxConcurrentOperationCount = 1
+            renderQueue.qualityOfService = .userInitiated
             images.countLimit = 96
             images.totalCostLimit = 3 * 1024 * 1024
         }
         func clear() {
+            generation &+= 1
+            renderQueue.cancelAllOperations()
+            pending.removeAll()
             fonts.removeAll()
             images.removeAllObjects()
         }
 
-        fileprivate func image(title: String, portal: Bool, language: String) -> Artwork {
-            let key = "\(format.scale)/\(portal)/\(language)/\(title)" as NSString
-            if let entry = images.object(forKey: key) { return entry }
+        func image(title: String, portal: Bool, language: String, scale: CGFloat) -> Artwork? {
+            let key = "\(scale)/\(portal)/\(language)/\(title)"
+            if let entry = images.object(forKey: key as NSString) { return entry }
+            guard pending.insert(key).inserted else { return nil }
             let fontKey = "\(portal)/\(language)"
             let font: UIFont
             if let cached = fonts[fontKey] {
@@ -93,15 +103,25 @@ final class LayerCaptionView: UIView {
                 font = LayerCaptionView.font(portal: portal, language: language)
                 fonts[fontKey] = font
             }
-            let entry = LayerCaptionView.render(title: title, portal: portal, language: language, font: font, format: format)
-            let bytes = entry.image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
-            images.setObject(entry, forKey: key, cost: bytes)
-            return entry
+            let revision = generation
+            renderQueue.addOperation { [weak self] in
+                let format = UIGraphicsImageRendererFormat.default()
+                format.scale = scale
+                let entry = LayerCaptionView.render(title: title, portal: portal, language: language, font: font, format: format)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == revision else { return }
+                    self.pending.remove(key)
+                    let bytes = entry.image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+                    self.images.setObject(entry, forKey: key as NSString, cost: bytes)
+                    self.didRender?()
+                }
+            }
+            return nil
         }
     }
 
-    init(title: String, portal: Bool, language: String, dark: Bool, dial: Bool, cache: ArtworkCache) {
-        let artwork = cache.image(title: title, portal: portal, language: language)
+    init(artwork: Artwork, portal: Bool, dark: Bool, dial: Bool) {
+        bitmapBytes = artwork.image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
         idleColor = portal ? ink(dark ? 0xeeeeee : 0x232a2c) : ink(dark ? 0xf5f0eb : 0xf2f2eb)
         accentColor = ink(portal && !dark ? 0x1d48bd : 0xffc428)
         super.init(frame: CGRect(origin: .zero, size: artwork.box))
@@ -181,7 +201,7 @@ final class LayerCaptionView: UIView {
         return OEMType.harmonyFont(size: size, weight: portal ? 500 : 560, locale: language)
     }
 
-    private static func render(title: String, portal: Bool, language: String, font: UIFont,
+    nonisolated private static func render(title: String, portal: Bool, language: String, font: UIFont,
                                format: UIGraphicsImageRendererFormat) -> Artwork {
         let text = Self.caption(title, font: font, portal: portal, language: language)
         let lineHeight = portal ? 14.3 : 15.3
@@ -223,7 +243,7 @@ final class LayerCaptionView: UIView {
         return Artwork(box: box, image: image, spokenTitle: text.string)
     }
 
-    private static func caption(_ title: String, font: UIFont, portal: Bool, language: String) -> NSAttributedString {
+    nonisolated private static func caption(_ title: String, font: UIFont, portal: Bool, language: String) -> NSAttributedString {
         let source = title as NSString
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .kern: portal ? 0 : -0.5,
             .init(kCTForegroundColorFromContextAttributeName as String): true]
@@ -254,5 +274,5 @@ final class LayerCaptionView: UIView {
         return text
     }
 
-    private static let ruby = try! NSRegularExpression(pattern: "<ruby>([^<>]+)<rt>([^<>]+)</rt></ruby>", options: .caseInsensitive)
+    nonisolated private static let ruby = try! NSRegularExpression(pattern: "<ruby>([^<>]+)<rt>([^<>]+)</rt></ruby>", options: .caseInsensitive)
 }

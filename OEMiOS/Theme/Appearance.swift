@@ -1,6 +1,19 @@
 import SwiftUI
 import UIKit
 
+@MainActor enum OEMDisplayRefresh {
+    static func maximum(for view: UIView?) -> Int {
+        let scene = view?.window?.windowScene ?? UIApplication.shared.connectedScenes
+            .first { $0.activationState == .foregroundActive } as? UIWindowScene
+        return min(120, scene?.screen.maximumFramesPerSecond ?? 60)
+    }
+
+    static func configure(_ link: CADisplayLink, for view: UIView?) {
+        let rate = Float(maximum(for: view))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, rate), maximum: rate, preferred: rate)
+    }
+}
+
 struct Appearance: UIViewRepresentable {
     let scheme: ColorScheme?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -71,6 +84,7 @@ struct Appearance: UIViewRepresentable {
             // live hierarchy; never freeze a partially rebuilt target snapshot.
             transitionFrames = 0
             let link = CADisplayLink(target: self, selector: #selector(advanceTransition(_:)))
+            OEMDisplayRefresh.configure(link, for: self)
             transitionLink = link
             link.add(to: .main, forMode: .common)
         }
