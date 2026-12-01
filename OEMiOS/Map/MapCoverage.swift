@@ -709,12 +709,14 @@ extension MapCoverage {
     }
 
     @MainActor static func releaseCache() {
+        cancelWarmup()
         cached.removeAll()
         Visibility.pruneCache()
     }
 
     @MainActor static func trimCache(keepingRegion region: String, source: String, layer: String) {
         let key = region + "/" + source + "/" + layer
+        cancelWarmup()
         cached.removeAll { $0.key != key }
         Visibility.pruneCache()
     }
@@ -739,13 +741,45 @@ extension MapCoverage {
         }
     }
     private static let loader = Loader()
+    @MainActor private static var warming: (key: String, task: Task<MapCoverage?, Never>)?
 
-    @MainActor static func prepare(region: String, source: String, layer: String) async -> MapCoverage? {
+    @MainActor private static func cancelWarmup() {
+        warming?.task.cancel()
+        warming = nil
+    }
+
+    @MainActor static func warm(region: String, source: String) {
+        let key = region + "/" + source + "/"
+        guard !cached.contains(where: { $0.key == key }), warming?.key != key else { return }
+        cancelWarmup()
+        let task = Task<MapCoverage?, Never> {
+            guard let coverage = await loader.prepare(region: region, source: source, layer: ""), !Task.isCancelled else { return nil }
+            remember(coverage, key: key)
+            warming = nil
+            return coverage
+        }
+        warming = (key, task)
+    }
+
+    @MainActor static func prepare(region: String, source: String, layer: String,
+                                   completion: @escaping @MainActor @Sendable (MapCoverage) -> Void) -> Task<Void, Never> {
         let key = region + "/" + source + "/" + layer
-        if let ready = cachedCoverage(for: key) { return ready }
-        guard let result = await loader.prepare(region: region, source: source, layer: layer), !Task.isCancelled else { return nil }
-        remember(result, key: key)
-        return result
+        let prefetch = warming?.key == key ? warming?.task : nil
+        // On a cache miss, dispatch before SwiftUI lays out the newly selected region.
+        return Task.detached(priority: .userInitiated) {
+            let result: MapCoverage?
+            if let ready = await prefetch?.value {
+                result = ready
+            } else {
+                result = await loader.prepare(region: region, source: source, layer: layer)
+            }
+            guard let result else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                remember(result, key: key)
+                completion(result)
+            }
+        }
     }
 
     @MainActor static func load(region: String, source: String, layer: String) -> MapCoverage {

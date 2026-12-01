@@ -14,9 +14,10 @@ try {
   await writeFile(path.join(directory, 'Check.swift'), `import Foundation
 @main struct Check {
 struct Manifest: Decodable { let regions: [String: MapCoverage.Levels] }
-@MainActor static func main() throws {
+@MainActor static func main() async throws {
 let assets = URL(fileURLWithPath: CommandLine.arguments[1])
 try checkSharedVisibility(assets)
+await checkCoverageSelection()
 checkRuns()
 var output: [[String: Any]] = []
 for source in ["clips", "satellite"] {
@@ -44,6 +45,23 @@ precondition(coverage.domain(viewport:CGSize(width:402,height:874),factor:16).re
 }
 }
 let data = try JSONSerialization.data(withJSONObject:output,options:[.sortedKeys]); FileHandle.standardOutput.write(data)
+}
+
+@MainActor static func checkCoverageSelection() async {
+    MapCoverage.releaseCache()
+    MapCoverage.warm(region: "Valley_4", source: "satellite")
+    var obsoleteDelivered = false
+    let obsolete = MapCoverage.prepare(region: "Wuling", source: "clips", layer: "") { _ in obsoleteDelivered = true }
+    obsolete.cancel()
+    var selected: MapCoverage?
+    let selection = MapCoverage.prepare(region: "Valley_4", source: "satellite", layer: "") { selected = $0 }
+    await selection.value
+    await obsolete.value
+    precondition(selected != nil && !obsoleteDelivered)
+    precondition(MapCoverage.cachedCoverage(for: "Wuling/clips/") == nil)
+    MapCoverage.trimCache(keepingRegion: "Valley_4", source: "satellite", layer: "")
+    precondition(MapCoverage.cachedCoverage(for: "Valley_4/satellite/")?.rects == selected?.rects)
+    MapCoverage.releaseCache()
 }
 
 @MainActor static func checkSharedVisibility(_ assets: URL) throws {

@@ -296,9 +296,8 @@ struct MapViewport<Content: View>: UIViewControllerRepresentable {
             preparingKey = nextKey
             canvas.isUserInteractionEnabled = false
             let region = parent.map.region, source = parent.map.tileSource, layer = parent.map.layer
-            coverageTask = Task { [weak self] in
-                guard let ready = await MapCoverage.prepare(region: region, source: source, layer: layer),
-                      !Task.isCancelled, let self, self.alive, self.preparingKey == nextKey else { return }
+            coverageTask = MapCoverage.prepare(region: region, source: source, layer: layer) { [weak self] ready in
+                guard let self, self.alive, self.preparingKey == nextKey else { return }
                 self.coverageTask = nil
                 self.preparingKey = nil
                 self.canvas.isUserInteractionEnabled = true

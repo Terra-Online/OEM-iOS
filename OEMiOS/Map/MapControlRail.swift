@@ -258,7 +258,11 @@ struct MapModeControls: View {
                             holdContext: holdContext,
                             locatorContent: onLocate.map { action in
                                 AnyView(RailLocatorButton(action: action).environment(map).environment(locator))
-                            }, onSelect: { index in
+                            }, onPress: { view in
+                    if !preview.active && (view == "map" || view == "satellite") {
+                        MapCoverage.warm(region: map.region, source: view == "satellite" ? "satellite" : "clips")
+                    }
+                }, onSelect: { index in
                     selectView(layerItems[index].id)
                 }, onChoice: { index, choice in
                     let layer = layerItems[index].choices[choice].id
@@ -597,6 +601,7 @@ private struct MapSegments: UIViewRepresentable {
     var presentsMenu = false
     var holdContext: HoldContext?
     var locatorContent: AnyView?
+    var onPress: ((String) -> Void)?
     let onSelect: (Int) -> Void
     var onChoice: ((Int, Int) -> Void)?
     var onHold: ((MapSegmentHold) -> Void)?
@@ -604,6 +609,7 @@ private struct MapSegments: UIViewRepresentable {
     func makeUIView(context: Context) -> SegmentRail { SegmentRail() }
 
     func updateUIView(_ view: SegmentRail, context: Context) {
+        view.onPress = onPress
         view.onSelect = onSelect
         view.onChoice = onChoice
         view.onHold = onHold
@@ -679,6 +685,7 @@ private struct MapSegments: UIViewRepresentable {
         private lazy var hold = HoldGesture(target: self, action: #selector(didHold))
         var rowHeight: CGFloat = 44
         var locale = "en-US"
+        var onPress: ((String) -> Void)?
         var onSelect: ((Int) -> Void)?
         var onChoice: ((Int, Int) -> Void)?
         var onHold: ((MapSegmentHold) -> Void)?
@@ -1064,6 +1071,7 @@ private struct MapSegments: UIViewRepresentable {
             let index = segment(at: point)
             guard feedbackIndex != index else { return }
             feedbackIndex = index
+            if began { onPress?(items[index].id) }
             railFeedback.selectionChanged()
             railFeedback.prepare()
         }
