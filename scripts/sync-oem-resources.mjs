@@ -1,5 +1,5 @@
 // Keep the native bundle bound to the same artwork, tile bytes and catalog as OEM.
-import { readFile, writeFile, mkdir, cp, readdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, cp, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -11,19 +11,81 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = path.resolve(root, '../Atlos/talos');
 const assets = path.join(root, 'OEMiOS/Resources/Assets');
 const json = async p => JSON.parse(await readFile(path.join(source, p), 'utf8'));
+// FontTools uses this timestamp when saving fonts, including the localization fonts.
+process.env.SOURCE_DATE_EPOCH ??= '0';
 await mkdir(assets, { recursive: true });
-for (const folder of ['images', 'logos']) await cp(path.join(source, 'src/assets', folder), path.join(assets, 'Source', folder), { recursive: true });
-await cp(path.join(source, 'public/files/text'), path.join(assets, 'files/text'), { recursive: true });
-for (const folder of ['clips', 'satellite']) await cp(path.join(source, 'public', folder), path.join(assets, folder), { recursive: true });
-const sharp = createRequire(path.join(source, 'package.json'))('sharp');
-await mkdir(path.join(assets, 'Rendered'), { recursive: true });
-for (const file of await readdir(path.join(source, 'src/assets/images/category'))) {
-  if (!file.endsWith('.svg')) continue;
-  // Web category CSS overrides the root fill, including SVGs authored with
-  // fill=none. Bake that inherited paint before producing template images.
-  const svg = (await readFile(path.join(source, 'src/assets/images/category', file), 'utf8'))
-    .replace(/(<svg\b[^>]*?)\sfill="[^"]*"/, '$1').replace('<svg', '<svg fill="#000"');
-  await sharp(Buffer.from(svg), { density: 144 }).resize(96, 96, { fit: 'inside' }).png().toFile(path.join(assets, 'Rendered', file.replace('.svg', '.png')));
+await (await import('./sync-runtime-assets.mjs')).syncRuntimeAssets();
+const artwork = path.join(source, 'src/assets');
+const categoriesDir = path.join(artwork, 'images/category');
+const ui = path.join(artwork, 'images/UI');
+const icons = path.join(assets, '../Assets.xcassets/Icons');
+const info = { author: 'xcode', version: 1 };
+const writeContents = (directory, contents) => writeFile(
+  path.join(directory, 'Contents.json'), JSON.stringify({ ...contents, info }, null, 2) + '\n',
+);
+const iconSources = new Map();
+for (const directory of [categoriesDir, path.join(artwork, 'logos'), path.join(ui, 'media')]) {
+  for (const file of (await readdir(directory)).sort()) {
+    if (file.endsWith('.svg')) iconSources.set(path.basename(file, '.svg'), path.join(directory, file));
+  }
+}
+// The UI checkmark takes precedence over the mark in logos.
+for (const name of ['locateopen', 'locateclose', 'layer', 'prev', 'check', 'map-pattern']) {
+  iconSources.set(name, path.join(ui, name + '.svg'));
+}
+// Unused duplicate of images/UI/layer.svg; keeping both collides under Xcode's
+// default Swift asset symbol generator (`_Layer` and `layer` -> `layer`).
+iconSources.delete('_Layer');
+for (let level = 0; level <= 5; level++) {
+  const name = 'Karma' + level;
+  iconSources.set(name, path.join(ui, 'avt', name + '.svg'));
+}
+
+await mkdir(icons, { recursive: true });
+for (const entry of await readdir(icons)) {
+  if (entry.endsWith('.imageset') && !iconSources.has(entry.slice(0, -'.imageset'.length))) {
+    await rm(path.join(icons, entry), { recursive: true, force: true });
+  }
+}
+await writeContents(icons, { properties: { 'provides-namespace': true } });
+for (const [name, file] of iconSources) {
+  const filename = name + '.svg';
+  const imageSet = path.join(icons, name + '.imageset');
+  let svg = (await readFile(file, 'utf8')).replace(/<svg\b[^>]*>/, tag => {
+    // Category icons and the Discord wordmark inherit their fill from Web CSS.
+    if (path.dirname(file) === categoriesDir || name === 'discord') {
+      tag = tag.replace(/\sfill="[^"]*"/, '').replace('<svg', '<svg fill="#000"');
+    }
+    // Give CoreSVG an intrinsic size without changing the source coordinate space.
+    const hasWidth = /\swidth=/.test(tag);
+    const hasHeight = /\sheight=/.test(tag);
+    if (!hasWidth || !hasHeight) {
+      const [, , width, height] = tag.match(/\sviewBox="([^"]+)"/)?.[1].trim().split(/[\s,]+/) ?? [];
+      if (!(Number(width) > 0 && Number(height) > 0)) throw new Error(`Missing SVG dimensions in ${file}`);
+      if (!hasWidth) tag = tag.replace('<svg', `<svg width="${width}"`);
+      if (!hasHeight) tag = tag.replace('<svg', `<svg height="${height}"`);
+    }
+    return tag;
+  });
+  // The wordmark references a clip path absent from its source.
+  if (name === 'discord') svg = svg.replace(/\sclip-path="url\(#[^)]+\)"/, '');
+  if (name === 'google') {
+    // CoreSVG misrenders these opaque luminance masks. Their white paths
+    // define hard clips for the original colored shapes.
+    for (const [mask, id, outline] of svg.matchAll(/<mask id="([^"]+)"[^>]*>\s*(<path\b[^>]*\sfill="white"\s*\/>)\s*<\/mask>/g)) {
+      svg = svg.replace(mask, `<clipPath id="${id}">${outline}</clipPath>`)
+        .replaceAll(`mask="url(#${id})"`, `clip-path="url(#${id})"`);
+    }
+  }
+  await mkdir(imageSet, { recursive: true });
+  await writeFile(path.join(imageSet, filename), svg);
+  await writeContents(imageSet, {
+    images: [{ filename, idiom: 'universal' }],
+    properties: { 'preserves-vector-representation': true, 'template-rendering-intent': 'original' },
+  });
+}
+for (const name of [...iconSources.keys(), '_Layer']) {
+  await rm(path.join(assets, 'Rendered', name + '.png'), { force: true });
 }
 await mkdir(path.join(assets, 'Fonts'), { recursive: true });
 for (const file of ['UD_ShinGo/UDShinGo_HK_R.ttf', 'UD_ShinGo/UDShinGo_JP_R.otf', 'UD_ShinGo/UDShinGo_CN_R.otf', 'UD_ShinGo/UDShinGo_CN_M.otf', 'UD_ShinGo/UDShinGo_CN_DB.otf', 'Harmony/HMSans_SC.ttf', 'Harmony/HMSans_TC.ttf']) await cp(path.join(source, 'src/assets/fonts_original', file), path.join(assets, 'Fonts', path.basename(file)));
@@ -41,11 +103,7 @@ for record in font['name'].names:
  if record.nameID in (1,3,4,6,16): record.string='OEMSubregionBold'.encode(record.getEncoding())
  elif record.nameID in (2,17): record.string='Bold'.encode(record.getEncoding())
 font.save(sys.argv[2])`, path.join(source, 'src/assets/fonts/Novecento/Novecento-WideBold.woff2'), path.join(assets, 'Fonts/OEMSubregionBold.ttf')]);
-await cp(path.join(source, 'src/assets/fonts/LICENSE'), path.join(assets, 'Fonts/LICENSE'), { recursive: true });
-for (const file of await readdir(path.join(source, 'src/assets/logos'))) {
-  if (file.endsWith('.svg')) await sharp(path.join(source, 'src/assets/logos', file), { density: 144 }).resize(96, 96, { fit: 'inside' }).png().toFile(path.join(assets, 'Rendered', file.replace('.svg', '.png')));
-}
-for (const name of ['locateopen', 'check', 'map-pattern']) await sharp(path.join(source, 'src/assets/images/UI', name + '.svg'), { density: 144 }).resize(name === 'map-pattern' ? 300 : 96, name === 'map-pattern' ? 300 : 96, { fit: 'inside' }).png().toFile(path.join(assets, 'Rendered', name + '.png'));
+await cp(path.join(source, 'src/assets/fonts/LICENSE'), path.join(assets, 'Fonts/LICENSE'), { recursive: true, filter: file => !path.basename(file).startsWith('.') });
 const coverage = await json('src/data/map/tileCoverage.json');
 const satelliteCoverage = await json('src/data/map/satelliteCoverage.json');
 const regions = await json('src/data/map/region.json');
@@ -66,6 +124,9 @@ for (const [id, region] of Object.entries(regions)) {
   region.layers = Object.fromEntries([['clips', coverage], ['satellite', satelliteCoverage]].map(([source, manifest]) => [source, [...new Set(Object.values(manifest.regions[id] ?? {}).flatMap(zoom => Object.keys(zoom)))].filter(Boolean)]));
 }
 const types = await json('src/data/marker/type.json');
+const stats = await json('src/data/marker/stats.json');
+// Web filter links index only the types with a positive world count.
+const routingTypes = Object.keys(types).filter(key => stats.world[key] > 0);
 const overrides = await json('src/data/marker/manual/overrides.json');
 const game = await json('src/locale/data/game/zh-CN.json');
 const order = ['collection', 'archives', 'exploration', 'natural', 'valuable', 'combat', 'npc', 'facility', 'mob', 'boss'];
@@ -106,7 +167,7 @@ const pointIds = Object.keys(lookup.points).sort((a, b) => /^\d+$/.test(a) && /^
 const markerIndexHash = createHash('sha256').update(JSON.stringify({ schemaVersion: 1, mapId: 'endfield', points: pointIds })).digest('hex');
 const versionDiff = await json('src/data/marker/diff.generated.json');
 const newlyAdded = Object.fromEntries((versionDiff.types ?? []).filter(row => row.length >= 2).map(([type, ...rest]) => [type, rest.slice(0, -1).map(String)]));
-const manifest = { routingTypes: Object.keys(types), regions, categories, items, points, groups, translations, newlyAdded, progress: { markerIndexHash, pointIds } };
+const manifest = { routingTypes, regions, categories, items, points, groups, translations, newlyAdded, progress: { markerIndexHash, pointIds } };
 await writeFile(path.join(assets, 'catalog.json'), JSON.stringify(manifest));
 for (const [src, dest] of [['tileCoverage.json', 'tileCoverage.json'], ['satelliteCoverage.json', 'satelliteCoverage.json']]) await cp(path.join(source, 'src/data/map', src), path.join(assets, dest));
 console.log(`Copied original artwork and tiles; ${items.length} types, ${Object.values(points).flat().length} points.`);
@@ -118,19 +179,12 @@ const require = createRequire(path.join(source, 'package.json'));
 const { build } = require('esbuild');
 const transformSource = await readFile(path.join(source, 'src/services/endfield/locatorTransform.ts'), 'utf8');
 const result = await build({
-  stdin: { contents: transformSource + '\nexport const nativeConfig = { transforms: REGION_TRANSFORMS, mapProfiles: MAP_ID_TO_PROFILE, mapRegions: MAP_ID_TO_REGION_KEY, profileRegions: REGION_KEY_BY_PROFILE };', resolveDir: path.join(source, 'src/services/endfield'), loader: 'ts' },
+  stdin: { contents: transformSource + '\nexport const locatorConfig = { transforms: REGION_TRANSFORMS, mapProfiles: MAP_ID_TO_PROFILE, mapRegions: MAP_ID_TO_REGION_KEY, profileRegions: REGION_KEY_BY_PROFILE };', resolveDir: path.join(source, 'src/services/endfield'), loader: 'ts' },
   bundle: true, write: false, format: 'esm', platform: 'node', alias: { '@': path.join(source, 'src') },
 });
-const transform = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
-await writeFile(path.join(assets, 'locator.json'), JSON.stringify(transform.nativeConfig));
-
-for (const file of await readdir(path.join(source, 'src/assets/images/UI/media'))) {
-  if (file.endsWith('.svg')) await sharp(path.join(source, 'src/assets/images/UI/media', file), { density: 144 }).resize(96, 96, { fit: 'inside' }).png().toFile(path.join(assets, 'Rendered', file.replace('.svg', '.png')));
-}
+const { locatorConfig } = await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].text).toString('base64'));
+await writeFile(path.join(assets, 'locator.json'), JSON.stringify(locatorConfig));
 
 await import("./sync-map-overlays.mjs");
-
-// Native identity cards use the same six Karma sprites as the Web card.
-for (let level = 0; level <= 5; level++) {
-  await sharp(path.join(source, 'src/assets/images/UI/avt', 'Karma' + level + '.svg'), { density: 288 }).png().toFile(path.join(assets, 'Rendered', 'Karma' + level + '.png'));
-}
+await import("./sync-map-visibility.mjs");
+await import("./sync-layer-scenes.mjs");

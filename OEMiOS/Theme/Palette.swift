@@ -26,30 +26,31 @@ struct OEMAssetImage: View {
     var template = false
     var item = false
 
-    @State private var image: UIImage?
+    @State private var loaded: (path: String, image: UIImage)?
 
     var body: some View {
-        Group {
-            if let image {
+        if !item, OEMResources.icon(name) != nil {
+            Image("Icons/\(name)")
+                .renderingMode(template ? .template : .original)
+                .resizable()
+        } else {
+            let path = item ? "Source/images/item/\(name).webp" : "Rendered/\(name).png"
+            let fallback = item ? "Source/images/marker/\(name).webp" : nil
+            if let image = OEMResources.cachedImage(path)
+                ?? fallback.flatMap(OEMResources.cachedImage)
+                ?? (loaded?.path == path ? loaded?.image : nil) {
                 Image(uiImage: image)
                     .renderingMode(template ? .template : .original)
                     .resizable()
             } else {
                 Color.clear
+                    .task(id: name) {
+                        let image = await Task.detached(priority: .userInitiated) {
+                            OEMResources.image(path) ?? fallback.flatMap(OEMResources.image)
+                        }.value
+                        if !Task.isCancelled, let image { loaded = (path, image) }
+                    }
             }
-        }
-        .task(id: name) {
-            let key = name
-            let originalItem = item
-            let loaded = await Task.detached(priority: .userInitiated) {
-                if originalItem {
-                    return OEMResources.image("Source/images/item/\(key).webp")
-                        ?? OEMResources.image("Source/images/marker/\(key).webp")
-                }
-                return OEMResources.image("Rendered/\(key).png")
-
-            }.value
-            if !Task.isCancelled { image = loaded }
         }
     }
 }
@@ -105,24 +106,42 @@ struct OEMGlassEffectContainer<Content: View>: View {
 
 // All artwork and tile paths resolve through this bundle boundary.
 enum OEMResources {
+    static let hasLimitedMemory = ProcessInfo.processInfo.physicalMemory <= 4 * 1024 * 1024 * 1024
+
     static let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.totalCostLimit = (hasLimitedMemory ? 24 : 32) * 1024 * 1024
         return cache
     }()
+    static func icon(_ name: String) -> UIImage? {
+        UIImage(named: "Icons/\(name)")
+    }
+
+    static func cachedImage(_ path: String) -> UIImage? {
+        cache.object(forKey: path as NSString)
+    }
+
     static func image(_ path: String) -> UIImage? {
-        if let cached = cache.object(forKey: path as NSString) { return cached }
-        guard let root = Bundle.main.resourceURL,
-              let image = UIImage(contentsOfFile: root.appendingPathComponent("Assets/" + path).path) else { return nil }
+        if path.hasPrefix("Rendered/"), path.hasSuffix(".png"),
+           let icon = icon(String(path.dropFirst("Rendered/".count).dropLast(".png".count))) {
+            return icon
+        }
+        if let cached = cachedImage(path) { return cached }
+        guard let image = uncachedImage(path) else { return nil }
         cache.setObject(image, forKey: path as NSString, cost: Int(image.size.width * image.size.height * 4))
         return image
+    }
+
+    static func uncachedImage(_ path: String) -> UIImage? {
+        guard let root = Bundle.main.resourceURL else { return nil }
+        return UIImage(contentsOfFile: root.appendingPathComponent("Assets/" + path).path)
     }
 }
 
 
 enum OEMType {
     static func register() {
-        for name in ["RobotoSlab-Regular.ttf", "RobotoSlab-Bold.ttf", "UDShinGo_HK_R.ttf", "UDShinGo_JP_R.otf", "UDShinGo_CN_R.otf", "Novecento-Medium.ttf", "UDShinGo_CN_M.otf", "UDShinGo_CN_DB.otf", "Novecento-WideMedium.otf", "Novecento-WideDemiBold.otf", "OEMSubregionBold.ttf", "HMSans_SC.ttf", "HMSans_TC.ttf", "UDShinGo_JP_DB.otf", "UDShinGo_HK_DB.ttf", "FedraSansPro-Book.ttf", "OEMCyrillic.otf", "OEMVietnamese.otf", "HMSans.otf", "LangOrigin.otf"] {
+        for name in ["RobotoSlab-Regular.ttf", "RobotoSlab-Bold.ttf", "UDShinGo_HK_R.ttf", "UDShinGo_JP_R.otf", "UDShinGo_CN_R.otf", "Novecento-Medium.ttf", "UDShinGo_CN_M.otf", "UDShinGo_CN_DB.otf", "Novecento-WideMedium.otf", "Novecento-WideDemiBold.otf", "OEMSubregionBold.ttf", "HMSans_SC.ttf", "HMSans_TC.ttf", "UDShinGo_JP_DB.otf", "UDShinGo_JP_M.otf", "UDShinGo_HK_DB.ttf", "FedraSansPro-Book.ttf", "OEMCyrillic.otf", "OEMVietnamese.otf", "HMSans.otf", "LangOrigin.otf"] {
             if let url = Bundle.main.resourceURL?.appendingPathComponent("Assets/Fonts/" + name) {
                 CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
             }
@@ -141,8 +160,8 @@ enum OEMType {
     static func number(_ size: CGFloat) -> Font { Font(latin(size)) }
     static func countFont(_ size: CGFloat) -> UIFont { latin(size) }
 
-    static func mapSiteText(_ value: String, size: CGFloat, locale: String) -> AttributedString {
-        let variation: [NSNumber: NSNumber] = [NSNumber(value: 0x77676874): NSNumber(value: 560)]
+    static func harmonyFont(size: CGFloat, weight: Int, locale: String) -> UIFont {
+        let variation: [NSNumber: NSNumber] = [NSNumber(value: 0x77676874): NSNumber(value: weight)]
         func descriptor(_ name: String) -> UIFontDescriptor {
             UIFontDescriptor(name: name, size: size).addingAttributes([
                 UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): variation
@@ -152,11 +171,17 @@ enum OEMType {
         if let name = ["zh-CN": "HarmonyOS_Sans_SC", "zh-HK": "HarmonyOS_Sans_TC"][locale] {
             fallbacks.append(descriptor(name))
         }
+        if locale == "ja-JP" {
+            fallbacks.append(UIFontDescriptor(name: "ShinGoPr6N-Regular", size: size))
+        }
         fallbacks.append(UIFont.systemFont(ofSize: size, weight: .medium).fontDescriptor)
         let face = descriptor("HarmonyOSSans-Regular").addingAttributes([.cascadeList: fallbacks])
+        return UIFont(descriptor: face, size: size)
+    }
+
+    static func mapSiteText(_ value: String, size: CGFloat, locale: String) -> AttributedString {
         var result = AttributedString(value)
-        // Place names use Harmony independently of the Novecento UI lettering.
-        result.font = Font(UIFont(descriptor: face, size: size))
+        result.font = Font(harmonyFont(size: size, weight: 560, locale: locale))
         return result
     }
 
@@ -232,28 +257,47 @@ struct ItemSelection: ViewModifier {
     let selected: Bool
     var progress: Double = 0
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var progressColor: Color {
         if progress >= 1 { return scheme == .dark ? OEMPalette.accentWarm.opacity(0.7) : OEMPalette.accent }
         return scheme == .dark ? OEMPalette.accent.opacity(0.8) : OEMPalette.accentYellow
     }
+
     func body(content: Content) -> some View {
+        let fill = selected ? min(1, max(0, progress)) : 0
+        let accent = progress >= 1 ? (scheme == .dark ? OEMPalette.accent : OEMPalette.accentWarm) : OEMPalette.text
         content
             .foregroundStyle(OEMPalette.text)
             .background {
-                GeometryReader { geometry in
-                    progressColor.frame(width: geometry.size.width * (selected ? min(1, max(0, progress)) : 0))
-                }
+                Rectangle().fill(progressColor)
+                    .scaleEffect(x: fill, y: 1, anchor: .leading)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: fill)
             }
-            .background(selected ? OEMPalette.selection : .clear)
+            .background {
+                Rectangle().fill(selected ? OEMPalette.selection : .clear)
+                    .shadow(color: .black.opacity(selected ? 0.36 : 0), radius: 2, y: 3)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selected)
+            }
             .overlay(alignment: .leading) {
-                if selected {
-                    Rectangle().fill(progress >= 1 ? (scheme == .dark ? OEMPalette.accent : OEMPalette.accentWarm) : OEMPalette.text).frame(width: 3)
-                }
+                Rectangle().fill(accent).frame(width: 3)
+                    .scaleEffect(x: 1, y: selected ? 1 : 0, anchor: .top)
+                    .animation(reduceMotion ? nil : .timingCurve(0.4, 0, 0.2, 1, duration: 0.22), value: selected)
+                    .allowsHitTesting(false)
             }
-            .compositingGroup()
-            .shadow(color: .black.opacity(selected ? 0.4 : 0), radius: 2, y: 3)
-            .animation(OEMMotion.standard, value: selected)
-            .animation(OEMMotion.standard, value: progress)
+    }
+}
+
+struct OEMPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.92 : 1)
+            .animation(reduceMotion ? nil : configuration.isPressed
+                       ? .easeOut(duration: 0.08) : .spring(response: 0.2, dampingFraction: 0.85),
+                       value: configuration.isPressed)
     }
 }
 
@@ -285,7 +329,7 @@ enum OEMMotion {
 extension View {
     /// A custom bar must participate in the scroll view's safe-area edge effect.
     /// A masked Material overlay only fades opacity; it does not vary the blur.
-    @ViewBuilder func nativeScrollBar<Bar: View>(edge: VerticalEdge, @ViewBuilder content: () -> Bar) -> some View {
+    @ViewBuilder func scrollBar<Bar: View>(edge: VerticalEdge, @ViewBuilder content: () -> Bar) -> some View {
         if #available(iOS 26.0, *) {
             safeAreaBar(edge: edge, spacing: 0, content: content)
         } else {
@@ -295,7 +339,7 @@ extension View {
         }
     }
 
-    @ViewBuilder func nativeScrollEdges(edges: Edge.Set = [.top, .bottom]) -> some View {
+    @ViewBuilder func softScrollEdges(edges: Edge.Set = [.top, .bottom]) -> some View {
         if #available(iOS 26.0, *) {
             scrollEdgeEffectStyle(.soft, for: edges)
                 .scrollEdgeEffectHidden(!edges.contains(.bottom), for: .bottom)

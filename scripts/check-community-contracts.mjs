@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const models = await readFile(path.join(root, 'OEMiOS/Community.swift'), 'utf8');
-const serviceFile = await readFile(path.join(root, 'OEMiOS/CommunityService.swift'), 'utf8');
+const models = await readFile(path.join(root, 'OEMiOS/Community/Community.swift'), 'utf8');
+const serviceFile = await readFile(path.join(root, 'OEMiOS/Community/CommunityService.swift'), 'utf8');
 const service = serviceFile.slice(serviceFile.indexOf('enum CommunityService {'), serviceFile.indexOf('@MainActor @Observable final'));
 const fixture = String.raw`
 import Foundation

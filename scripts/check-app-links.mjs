@@ -10,10 +10,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const web = path.resolve(root, '../Atlos/talos');
 const directory = await mkdtemp(path.join(tmpdir(), 'oem-app-links-'));
 try {
-  const typeDictionary = JSON.parse(await readFile(path.join(web, 'src/data/marker/type.json'), 'utf8'));
+  const typeCatalog = JSON.parse(await readFile(path.join(web, 'src/data/marker/type.json'), 'utf8'));
+  const stats = JSON.parse(await readFile(path.join(web, 'src/data/marker/stats.json'), 'utf8'));
+  const typeDictionary = Object.fromEntries(Object.entries(typeCatalog).filter(([key]) => stats.world[key] > 0));
   const types = Object.keys(typeDictionary);
   const catalog = JSON.parse(await readFile(path.join(root, 'OEMiOS/Resources/Assets/catalog.json'), 'utf8'));
-  if (JSON.stringify(catalog.routingTypes) !== JSON.stringify(types)) throw new Error('routingTypes must match the full source dictionary and its insertion order');
+  if (JSON.stringify(catalog.routingTypes) !== JSON.stringify(types)) throw new Error('routingTypes must match the active Web dictionary and its insertion order');
   const referenceSource = (await readFile(path.join(web, 'src/services/routing/filterCodec.ts'), 'utf8'))
     .replace("import { MARKER_TYPE_DICT } from '@/data/marker';", `const MARKER_TYPE_DICT = ${JSON.stringify(typeDictionary)};`);
   const referencePath = path.join(directory, 'filterCodec.ts');
@@ -55,9 +57,9 @@ try {
   }
   const points = Object.entries(catalog.points).flatMap(([region, values]) => values.map(point => ({ ...point, region })));
   for (const point of points) if (point.token !== encodePointIdToken(point.id)) throw new Error(`Stale bundled token: ${point.id}`);
-  const mapSource = await readFile(path.join(root, 'OEMiOS/MapState.swift'), 'utf8');
+  const mapSource = await readFile(path.join(root, 'OEMiOS/Map/MapState.swift'), 'utf8');
   const model = mapSource.slice(mapSource.indexOf('struct Catalog:'), mapSource.indexOf('\nenum AppPanel:'));
-  const routeSource = await readFile(path.join(root, 'OEMiOS/Routing.swift'), 'utf8');
+  const routeSource = await readFile(path.join(root, 'OEMiOS/App/Routing.swift'), 'utf8');
   const routing = routeSource.slice(0, routeSource.indexOf('extension MapState')) + routeSource.slice(routeSource.indexOf('enum AppLink {'));
   const fixture = path.join(directory, 'filters.json');
   await writeFile(fixture, JSON.stringify(filters));

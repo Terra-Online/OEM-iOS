@@ -8,6 +8,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.resolve(root, '../Atlos/talos/package.json'));
 const { IntlMessageFormat } = require('intl-messageformat');
 const bundle = JSON.parse(fs.readFileSync(path.join(root, 'OEMiOS/Resources/Assets/localization.json')));
+const appUI = JSON.parse(fs.readFileSync(path.join(root, 'scripts/localization/app-ui.json')));
+for (const [locale, catalog] of Object.entries(bundle.catalogs)) {
+  for (const [key, fallback] of Object.entries(appUI['en-US'])) {
+    if (catalog.ui[key] !== (appUI[locale]?.[key] ?? fallback)) {
+      throw new Error(`App localization fallback mismatch: ${locale}/${key}`);
+    }
+  }
+}
 const cases = [];
 if (bundle.languages.length !== 22) throw new Error('Expected the full 22-language catalog');
 for (const [locale, catalog] of Object.entries(bundle.catalogs)) {
@@ -27,7 +35,7 @@ for (const [locale, catalog] of Object.entries(bundle.catalogs)) {
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'oem-locales-'));
 try {
   fs.writeFileSync(path.join(directory, 'cases.json'), JSON.stringify(cases));
-  const swift = fs.readFileSync(path.join(root, 'OEMiOS/MessageFormat.swift'), 'utf8');
+  const swift = fs.readFileSync(path.join(root, 'OEMiOS/Shared/MessageFormat.swift'), 'utf8');
   fs.writeFileSync(path.join(directory, 'main.swift'), swift + `
 struct Case: Decodable { let locale: String; let template: String; let key: String; let values: [String:String]; let expected: String }
 let cases = try JSONDecoder().decode([Case].self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))

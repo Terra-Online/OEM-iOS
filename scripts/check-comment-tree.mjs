@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const services = await readFile(path.join(root, 'OEMiOS/Community.swift'), 'utf8');
-const panels = await readFile(path.join(root, 'OEMiOS/Views/CommunityViews.swift'), 'utf8');
+const services = await readFile(path.join(root, 'OEMiOS/Community/Community.swift'), 'utf8');
+const panels = await readFile(path.join(root, 'OEMiOS/Community/CommunityViews.swift'), 'utf8');
 const comment = services.match(/^    struct Comment: Decodable, Identifiable \{[\s\S]*?^    }/m)?.[0];
 const batch = services.match(/^    struct Batch<T: Decodable>[^\n]+/m)?.[0];
 const tree = panels.match(/^private enum CommentTree \{[\s\S]*?^}/m)?.[0];

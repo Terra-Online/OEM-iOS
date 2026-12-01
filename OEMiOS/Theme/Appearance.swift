@@ -3,7 +3,6 @@ import UIKit
 
 struct Appearance: UIViewRepresentable {
     let scheme: ColorScheme?
-    var animated = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var style: UIUserInterfaceStyle {
@@ -23,26 +22,24 @@ struct Appearance: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Host, context: Context) {
-        view.setStyle(style, animated: animated && !reduceMotion)
+        view.setStyle(style, animated: !reduceMotion)
     }
 
     final class Host: UIView {
         private var style: UIUserInterfaceStyle = .unspecified
-        private weak var styledWindow: UIWindow?
-        private weak var transitionView: UIView?
+        private var transitionView: UIView?
+        private var transitionLink: CADisplayLink?
+        private var transitionFrames = 0
+        private var transitionAnimator: UIViewPropertyAnimator?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            if window == nil {
-                transitionView?.removeFromSuperview()
-                transitionView = nil
-                styledWindow = nil
-                return
-            }
+            if window == nil { cancelTransition(); return }
             updateWindow(animated: false)
         }
 
         func setStyle(_ style: UIUserInterfaceStyle, animated: Bool) {
+            if !animated { cancelTransition() }
             guard self.style != style else { return }
             self.style = style
             // Let SwiftUI finish its update before changing the hosting window's traits.
@@ -50,50 +47,61 @@ struct Appearance: UIViewRepresentable {
         }
 
         private func updateWindow(animated: Bool) {
-            guard let window else { return }
-            let firstApplication = styledWindow !== window
-            styledWindow = window
-            guard window.overrideUserInterfaceStyle != style else { return }
-
-            let shouldAnimate = animated && !firstApplication && window.windowScene?.activationState == .foregroundActive
-            let snapshot = shouldAnimate && window.rootViewController?.presentedViewController != nil
-                ? window.snapshotView(afterScreenUpdates: false) : nil
-            transitionView?.layer.removeAllAnimations()
-            transitionView?.removeFromSuperview()
-            transitionView = nil
-            let style = style
-            let update = {
-                window.overrideUserInterfaceStyle = style
-                window.layoutIfNeeded()
-            }
+            guard let window, window.overrideUserInterfaceStyle != style else { return }
+            let shouldAnimate = animated && window.windowScene?.activationState == .foregroundActive
+            // Capture the displayed old appearance before changing any traits.
+            // During an interrupted fade this also retains its current mixture.
+            let snapshot = shouldAnimate ? window.snapshotView(afterScreenUpdates: false) : nil
+            cancelTransition()
             if let snapshot {
-                // Presented system controls resolve their colors on different passes.
-                // Fade their complete old appearance together; map controls stay live.
-                UIView.performWithoutAnimation(update)
                 snapshot.frame = window.bounds
                 snapshot.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 snapshot.isUserInteractionEnabled = false
                 snapshot.accessibilityElementsHidden = true
                 window.addSubview(snapshot)
                 transitionView = snapshot
-                DispatchQueue.main.async { [weak self, weak snapshot] in
-                    guard let self, let snapshot, self.transitionView === snapshot else { return }
-                    window.layoutIfNeeded()
-                    UIView.animate(withDuration: 0.35, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
-                        snapshot.alpha = 0
-                    } completion: { [weak self] _ in
-                        snapshot.removeFromSuperview()
-                        if self?.transitionView === snapshot { self?.transitionView = nil }
-                    }
-                }
-            } else if shouldAnimate {
-                // Keep control animations live instead of freezing them in a window snapshot.
-                UIView.transition(with: window, duration: 0.35,
-                                  options: [.transitionCrossDissolve, .allowAnimatedContent, .allowUserInteraction, .beginFromCurrentState, .curveEaseInOut],
-                                  animations: update)
-            } else {
-                UIView.performWithoutAnimation(update)
             }
+            UIView.performWithoutAnimation {
+                window.overrideUserInterfaceStyle = self.style
+                window.layoutIfNeeded()
+            }
+            guard snapshot != nil else { return }
+            // Native materials commit their new masks after trait propagation.
+            // Keep the old image opaque for two display-link callbacks, then reveal the
+            // live hierarchy; never freeze a partially rebuilt target snapshot.
+            transitionFrames = 0
+            let link = CADisplayLink(target: self, selector: #selector(advanceTransition(_:)))
+            transitionLink = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        @objc private func advanceTransition(_ link: CADisplayLink) {
+            guard link === transitionLink, let window, let snapshot = transitionView,
+                  snapshot.superview === window else { cancelTransition(); return }
+            UIView.performWithoutAnimation { window.layoutIfNeeded() }
+            transitionFrames += 1
+            guard transitionFrames >= 2 else { return }
+            link.invalidate()
+            transitionLink = nil
+            let animator = UIViewPropertyAnimator(duration: 0.35, curve: .easeInOut) { snapshot.alpha = 0 }
+            animator.addCompletion { [weak self, weak snapshot] _ in
+                snapshot?.removeFromSuperview()
+                if self?.transitionView === snapshot {
+                    self?.transitionView = nil
+                    self?.transitionAnimator = nil
+                }
+            }
+            transitionAnimator = animator
+            animator.startAnimation()
+        }
+
+        private func cancelTransition() {
+            transitionLink?.invalidate()
+            transitionLink = nil
+            transitionAnimator?.stopAnimation(true)
+            transitionAnimator = nil
+            transitionView?.removeFromSuperview()
+            transitionView = nil
         }
     }
 }

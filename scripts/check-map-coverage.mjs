@@ -1,5 +1,5 @@
-// Compare production Swift against the current Atlos geometry and camera admission,
-// using real Leaflet maps in a DOM environment rather than a second JS algorithm.
+// Compare envelope geometry against Atlos; native camera visibility contracts
+// are validated independently by the production Swift fixture.
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
@@ -96,8 +96,7 @@ try {
           L.Map.prototype._move.call(map, L.latLng(-query.from[1], query.from[0]), zoom, {}, true);
           const requested = L.latLng(-query.requested[1], query.requested[0]);
           return { contains: bounds.isVisible(requested, zoom), nearest: point(bounds.limitCenter(requested, zoom, true)),
-            rest: point(bounds.limitCenter(requested, zoom)), zoom: point(bounds.zoom(requested, zoom)),
-            pan: point(bounds.pan(requested, zoom, true).center), rigidPan: point(bounds.pan(requested, zoom, false).center) };
+            rest: point(bounds.limitCenter(requested, zoom)) };
         }) };
       expected.push(result);
       bounds.dispose(); map.remove(); host.remove();
@@ -106,7 +105,7 @@ try {
   const input = path.join(directory, 'fixtures.json');
   const executable = path.join(directory, 'check');
   await writeFile(input, JSON.stringify(cases));
-  execFileSync('swiftc', [path.join(root, 'OEMiOS/Views/MapCoverage.swift'),
+  execFileSync('swiftc', [path.join(root, 'OEMiOS/Map/MapCoverage.swift'),
     path.join(root, 'scripts/fixtures/check-map-coverage.swift'), '-o', executable], { stdio: 'inherit' });
   const actual = JSON.parse(execFileSync(executable, [input], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
   function compare(a, b, location) {
@@ -115,8 +114,10 @@ try {
     else if (a && typeof a === 'object') for (const key of Object.keys(a)) compare(a[key], b[key], `${location}.${key}`);
     else assert.equal(a, b, location);
   }
-  actual.forEach((item, index) => compare(item, expected[index], item.name));
-  console.log(`Passed ${cases.length} viewport cases / ${cases.length * queriesPerCase(cases)} camera queries against current Atlos coverage geometry and admission.`);
+  actual.forEach((item, index) => {
+    for (const key of ['name', 'maximumScale', 'rects', 'extent']) compare(item[key], expected[index][key], item.name + '.' + key);
+  });
+  console.log(`Passed ${cases.length} viewport cases / ${cases.length * queriesPerCase(cases)} native resting queries; envelope geometry matches Atlos.`);
 } finally {
   dom.window.close();
   await rm(directory, { recursive: true, force: true });

@@ -8,7 +8,7 @@ const dir = await mkdtemp(path.join(tmpdir(), 'oem-map-state-'));
 try {
   // The state and catalog are production code; only unrelated UI dependencies
   // are substituted so persistence checks run without launching the app.
-  const source = (await readFile(path.join(root, 'OEMiOS/MapState.swift'), 'utf8')).split('\nstruct Localization:')[0];
+  const source = (await readFile(path.join(root, 'OEMiOS/Map/MapState.swift'), 'utf8')).split('\nstruct Localization:')[0];
   await writeFile(path.join(dir, 'State.swift'), source + `
 struct MarkerTarget {}
 struct MapCoverage { var maximumScale: CGFloat = 1; static func load(region: String, source: String, layer: String) -> Self { Self() } }

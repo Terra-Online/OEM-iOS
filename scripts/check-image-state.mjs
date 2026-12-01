@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const source = await readFile(path.join(root, 'OEMiOS/Views/CommunityViews.swift'), 'utf8');
+const source = await readFile(path.join(root, 'OEMiOS/Community/CommunityViews.swift'), 'utf8');
 const names = ['ImageSelection'];
 const declarations = names.map(name => {
   // These are file-level declarations. Their terminating brace is unindented;

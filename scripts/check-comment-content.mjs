@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const source = await readFile(path.join(root, 'OEMiOS/Views/CommentContent.swift'), 'utf8');
+const source = await readFile(path.join(root, 'OEMiOS/Community/CommentContent.swift'), 'utf8');
 const parser = source.slice(source.indexOf('indirect enum CommentInline'), source.indexOf('\nstruct CommunityContent:'));
 const { getCommentLength } = await import(pathToFileURL(path.join(root, '../Bayes/src/services/ugc/contract/commentContent.ts')));
 const inputs = [

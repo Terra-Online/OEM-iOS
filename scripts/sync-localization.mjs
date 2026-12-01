@@ -15,6 +15,8 @@ function flatten(object, prefix = '', output = {}) {
   }
   return output;
 }
+// App-only controls share the bundled lookup and English fallback contract.
+const appUI = JSON.parse(await readFile(path.join(root, 'scripts/localization/app-ui.json'), 'utf8'));
 const fallback = flatten(await read('locale/data/ui/en-US.json'));
 const userHubFallback = flatten((await read('../apps/user-hub/src/locale/data/ui/en-US.json')).userHub, 'userHub');
 const catalogs = {};
@@ -23,6 +25,8 @@ for (const language of SUPPORTED_LANGS) {
   catalogs[language] = {
     ui: {
       ...fallback,
+      ...appUI['en-US'],
+      ...(appUI[language] ?? {}),
       ...flatten(await read(`locale/data/ui/${language}.json`)),
       ...userHubFallback,
       ...flatten((await read(`../apps/user-hub/src/locale/data/ui/${language}.json`)).userHub, 'userHub'),
@@ -37,7 +41,7 @@ await writeFile(path.join(destination, 'localization.json'), JSON.stringify({
   languages: SUPPORTED_LANGS.map(id => ({ id, label: LANG_NATIVE_LABELS[id], code: getLangDisplayCode(id), full: FULL_LANGS.includes(id) })),
   catalogs,
 }));
-for (const name of ['UD_ShinGo/UDShinGo_JP_DB.otf', 'UD_ShinGo/UDShinGo_HK_DB.ttf', 'Fedra/FedraSansPro-Book.ttf']) {
+for (const name of ['UD_ShinGo/UDShinGo_JP_DB.otf', 'UD_ShinGo/UDShinGo_JP_M.otf', 'UD_ShinGo/UDShinGo_HK_DB.ttf', 'Fedra/FedraSansPro-Book.ttf']) {
   await cp(path.join(source, 'assets/fonts_original', name), path.join(destination, 'Fonts', path.basename(name)));
 }
 // The web registers overlapping PostScript names as separate CSS faces. Give the

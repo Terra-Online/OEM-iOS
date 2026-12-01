@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const source=await readFile(path.join(root,'OEMiOS/NotificationsState.swift'),'utf8');
+const source=await readFile(path.join(root,'OEMiOS/Notifications/NotificationsState.swift'),'utf8');
 const dto=source.slice(source.indexOf('extension OEMAPI {'),source.indexOf('@MainActor'));
 const helpers=source.slice(source.indexOf('    static func applyingRead'),source.indexOf('    private struct Event'));
 const tests=String.raw`

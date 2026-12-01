@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const models = await readFile(path.join(root, 'OEMiOS/Community.swift'), 'utf8');
-const service = await readFile(path.join(root, 'OEMiOS/CommunityService.swift'), 'utf8');
-const routing = (await readFile(path.join(root, 'OEMiOS/Routing.swift'), 'utf8')).split('extension MapState')[0];
+const models = await readFile(path.join(root, 'OEMiOS/Community/Community.swift'), 'utf8');
+const service = await readFile(path.join(root, 'OEMiOS/Community/CommunityService.swift'), 'utf8');
+const routing = (await readFile(path.join(root, 'OEMiOS/App/Routing.swift'), 'utf8')).split('extension MapState')[0];
 const transport = String.raw`
 import Foundation
 enum Catalog { struct Point { let id: String; let token: String?; let type: String } }

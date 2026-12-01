@@ -116,6 +116,12 @@ final class CountingDefaults: UserDefaults, @unchecked Sendable {
         alwaysSaving.labelsEnabled = true
         alwaysSaving.categoryExpansion = ["collection": true, "exploration": false]
         alwaysSaving.moveCategory("collection", before: "exploration")
+        let firstOrder = alwaysSaving.orderedCategories.map(\.id)
+        alwaysSaving.moveCategory("collection", to: firstOrder.last!)
+        precondition(alwaysSaving.categoryOrder == firstOrder.filter { $0 != "collection" } + ["collection"],
+                     "Moving down must insert after the target, including the bottom slot")
+        alwaysSaving.moveCategory("collection", to: "exploration")
+        precondition(alwaysSaving.categoryOrder == firstOrder, "Moving up must insert before the target")
         alwaysSaving.saveViewport(scale: 3, offset: CGSize(width: -20, height: 40), in: "Wuling")
         alwaysSaving.saveViewport(scale: 4, offset: CGSize(width: 80, height: -160))
         let saved = try JSONSerialization.jsonObject(with: defaults.data(forKey: "mapState")!) as! [String: Any]
@@ -129,6 +135,40 @@ final class CountingDefaults: UserDefaults, @unchecked Sendable {
         precondition(roundTrip.clusterEnabled && !roundTrip.boundaryEnabled && roundTrip.labelsEnabled, "Manual trigger changes must persist")
         precondition(roundTrip.categoryExpansion == alwaysSaving.categoryExpansion && roundTrip.categoryOrder == alwaysSaving.categoryOrder, "Sidebar expansion and order changes must persist")
         precondition(roundTrip.viewports.count == 2 && roundTrip.viewports["Wuling"]?.scale == 3 && roundTrip.viewports["Wuling"]?.x == -20 && roundTrip.viewports["Wuling"]?.y == 40 && roundTrip.viewports["Valley_4"]?.scale == 4 && roundTrip.viewports["Valley_4"]?.x == 80 && roundTrip.viewports["Valley_4"]?.y == -160, "Camera changes must persist for explicit and current regions")
-        print("PASS: tap cycle, batch persistence, manual clustering, legacy false-preference migration, all saved fields, unknown progress and account ownership")
+        let nonCollectiblePoints = ["natural", "combat", "facility"].map { category in
+            let types = Set(catalog.items.filter { $0.category == category }.map(\.id))
+            return catalog.points["Valley_4"]!.first { types.contains($0.type) }!
+        }
+        let priorProgress = roundTrip.collected
+        roundTrip.replaceHighlighted([])
+        for marker in nonCollectiblePoints {
+            precondition(!roundTrip.isCollectible(marker))
+            let revision = roundTrip.detailNavigationRevision
+            roundTrip.clickMarker(marker)
+            precondition(roundTrip.highlighted == [marker.id] && roundTrip.collected == priorProgress, "First tap only highlights")
+            precondition(roundTrip.detail?.id == marker.id && roundTrip.detailNavigationRevision == revision + 1
+                         && roundTrip.selected.contains(marker.type), "Tap still opens detail and selects the type")
+            defaults.writes = 0
+            roundTrip.toggleCollected(marker)
+            precondition(roundTrip.highlighted == [marker.id] && roundTrip.collected == priorProgress && defaults.writes == 0,
+                         "Collect action is a no-op")
+            roundTrip.clickMarker(marker)
+            precondition(roundTrip.highlighted.isEmpty && roundTrip.collected == priorProgress, "Second tap clears only the highlight")
+        }
+
+        let legacyIDs = Set(nonCollectiblePoints.map(\.id))
+        roundTrip.mergeCollected(legacyIDs)
+        let synced = MapState(defaults: defaults, catalog: catalog)
+        for marker in nonCollectiblePoints {
+            precondition(!synced.isCollected(marker) && synced.countCollected(marker.type) == 0, "Legacy IDs do not count toward iOS progress")
+            synced.clickMarker(marker)
+            precondition(synced.highlighted == [marker.id] && !synced.isCollected(marker), "Legacy IDs still allow highlights")
+            synced.toggleCollected(marker)
+            synced.clickMarker(marker)
+            precondition(synced.highlighted.isEmpty, "Second tap clears the highlight even with a legacy ID")
+        }
+        let syncedReload = MapState(defaults: defaults, catalog: catalog)
+        precondition(syncedReload.collected == priorProgress.union(legacyIDs), "Non-collectible Web IDs survive interactions and persistence")
+        print("PASS: collectible tap cycle, non-collectible highlight toggles, batch persistence, manual clustering, legacy migration, saved fields, lossless Web progress and account ownership")
     }
 }
