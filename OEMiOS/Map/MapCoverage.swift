@@ -16,9 +16,11 @@ struct MapCoverage {
     let imagery: [CGRect]
     private let unit: CGFloat
     private let alpha: Visibility?
+    private let seedRows: [AlphaSeeds.Row]
 
     init(coverage: Levels, suffixes: [String], maxNativeZoom: Int, zoomAllowance: CGFloat, preserveBays: Bool = false, alpha: Visibility? = nil) {
         self.alpha = alpha
+        seedRows = alpha.map(AlphaSeeds.rows) ?? []
         let unit = 200 / CGFloat(pow(2, Double(maxNativeZoom)))
         self.unit = unit
         maximumScale = CGFloat(pow(2, Double(maxNativeZoom) + Double(zoomAllowance))) / 4
@@ -38,7 +40,7 @@ struct MapCoverage {
         }
         let size = CGSize(width: viewport.width / factor, height: viewport.height / factor)
         if let alpha {
-            let seeds = AlphaSeeds(alpha: alpha, size: size)
+            let seeds = AlphaSeeds(alpha: alpha, size: size, rows: seedRows)
             return Domain(rectangleSeeds: [], fallback: [], imagery: imagery, visibility: visibility,
                           outline: rects, size: size, targetFraction: seeds.targetFraction, alphaSeeds: seeds)
         }
@@ -111,7 +113,31 @@ struct MapCoverage {
         let size: CGSize
         let targetFraction: CGFloat
 
-        init(alpha: Visibility, size: CGSize) {
+        struct Row {
+            let start: Int
+            let end: Int
+            let minY: CGFloat
+            let maxY: CGFloat
+        }
+
+        let rows: [Row]
+
+        static func rows(_ alpha: Visibility) -> [Row] {
+            var rows: [Row] = []
+            var start = 0
+            while start < alpha.seeds.count {
+                let minY = alpha.origin.y + floor((alpha.seeds[start].y - alpha.origin.y) / 8) * 8
+                let maxY = minY + 8
+                var end = start + 1
+                while end < alpha.seeds.count && alpha.seeds[end].y < maxY { end += 1 }
+                rows.append(Row(start: start, end: end, minY: minY, maxY: maxY))
+                start = end
+            }
+            return rows
+        }
+
+        init(alpha: Visibility, size: CGSize, rows: [Row]) {
+            self.rows = rows
             self.alpha = alpha
             self.size = size
             // One quarter-filled viewport establishes the target. Interior seeds
@@ -127,8 +153,65 @@ struct MapCoverage {
             targetFraction = maximum >= 0.25 ? 0.25 : maximum * 0.95
         }
 
-        // Legal camera positions resolve directly from the alpha integral.
-        // Materialize the ordered projection candidates only near an edge.
+        enum Search {
+            case firstVisible
+            case nearestVisible
+            case nearest
+        }
+
+        // Each 8-unit mask row stores centroids in increasing x order.
+        // Keep the original visit order for equal-distance projections.
+        func search(from point: CGPoint, _ search: Search) -> CGPoint? {
+            let halfWidth = size.width / 2, halfHeight = size.height / 2
+            let keepingPointVisible = search != .nearest
+            let width = keepingPointVisible ? halfWidth + 1e-7 : .infinity
+            let height = keepingPointVisible ? halfHeight + 1e-7 : .infinity
+            var distance = CGFloat.infinity
+            var best: CGPoint?
+            for row in rows {
+                // Allow one mask pixel around the coarse range. The exact tests
+                // below handle seeds on fractional viewport edges.
+                let yRange = min(height, distance) + 1
+                if row.maxY < point.y - yRange || row.minY > point.y + yRange { continue }
+                let left = point.x - min(width, distance) - 1
+                var low = row.start, high = row.end
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if alpha.seeds[mid].x < left { low = mid + 1 } else { high = mid }
+                }
+                var index = low
+                while index < row.end {
+                    let seed = alpha.seeds[index]
+                    index += 1
+                    if seed.x > point.x + min(width, distance) + 1 { break }
+                    if abs(seed.y - point.y) > yRange { continue }
+                    if search == .firstVisible {
+                        guard seed.x + halfWidth >= point.x - 1e-7, seed.x - halfWidth <= point.x + 1e-7,
+                              seed.y + halfHeight >= point.y - 1e-7, seed.y - halfHeight <= point.y + 1e-7 else { continue }
+                        if alpha.fraction(at: seed, size: size, filled: true) + 1e-7 >= targetFraction { return seed }
+                        continue
+                    }
+                    let candidate: CGPoint
+                    if keepingPointVisible {
+                        let minX = max(seed.x, point.x - halfWidth), minY = max(seed.y, point.y - halfHeight)
+                        let maxX = min(seed.x, point.x + halfWidth), maxY = min(seed.y, point.y + halfHeight)
+                        if minX > maxX + 1e-7 || minY > maxY + 1e-7 { continue }
+                        candidate = CGPoint(x: max(minX, min(point.x, maxX)), y: max(minY, min(point.y, maxY)))
+                    } else {
+                        candidate = seed
+                    }
+                    let d = hypot(candidate.x - point.x, candidate.y - point.y)
+                    if d < distance - 1e-8 && alpha.fraction(at: seed, size: size, filled: true) + 1e-7 >= targetFraction {
+                        if d < 1e-8 { return candidate }
+                        best = candidate
+                        distance = d
+                    }
+                }
+            }
+            return best
+        }
+
+        // Explicit domain enumeration can request all legal seed rectangles.
         lazy var allowed: [CGRect] = alpha.seeds.compactMap { point in
             alpha.fraction(at: point, size: size, filled: true) + 1e-7 >= targetFraction
                 ? CGRect(origin: point, size: .zero) : nil
@@ -190,9 +273,13 @@ struct MapCoverage {
         }
         func rest(_ point: CGPoint) -> CGPoint { nearest(point).0 }
         func nearestHard(_ point: CGPoint) -> CGPoint { rest(point) }
-        func containsHard(_ point: CGPoint) -> Bool { hard.isEmpty || legal(point) }
+        func containsHard(_ point: CGPoint) -> Bool {
+            if let alpha { return alpha.seeds.isEmpty || legal(point) }
+            return hard.isEmpty || legal(point)
+        }
         private func hasPreferredView(of point: CGPoint) -> Bool {
-            allowed.contains { rect in
+            if let alphaSeeds { return alphaSeeds.search(from: point, .firstVisible) != nil }
+            return allowed.contains { rect in
                 rect.maxX + size.width / 2 >= point.x - 1e-7 && rect.minX - size.width / 2 <= point.x + 1e-7
                     && rect.maxY + size.height / 2 >= point.y - 1e-7 && rect.minY - size.height / 2 <= point.y + 1e-7
             }
@@ -226,7 +313,14 @@ struct MapCoverage {
             if legal(point) { return (point, effectiveFraction(at: point) + 1e-7 < targetFraction) }
             var best = point, distance = CGFloat.infinity, usesFallback = false
             let needsTileInView = alpha?.contains(point) ?? imagery.contains { Self.contains($0, point) }
-            for (rectangles, isFallback) in [(allowed, false), (fallback, true)] {
+            if let alphaSeeds {
+                if let seed = alphaSeeds.search(from: point, needsTileInView ? .nearestVisible : .nearest) {
+                    best = seed
+                    distance = hypot(point.x - seed.x, point.y - seed.y)
+                    if distance < 1e-8 { return (point, false) }
+                }
+            }
+            for (rectangles, isFallback) in [(rectangleSeeds, false), (fallback, true)] {
                 if isFallback && distance.isFinite { break }
                 for rect in rectangles {
                     var minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
@@ -301,6 +395,10 @@ struct MapCoverage {
         let width: Int
         let height: Int
         let seeds: [CGPoint]
+        // The raw integral covers the domain. Above or left of the first differing sample,
+        // both prefix sums are identical. The filled table stores just the remaining rectangle.
+        private let filledLeft: Int
+        private let filledTop: Int
         private let raw: [UInt32]
         private let filled: [UInt32]
 
@@ -313,7 +411,7 @@ struct MapCoverage {
             guard width > 0, height > 0, width <= 16_000_000 / height, word(20) == Float(1).bitPattern else { return nil }
             let origin = CGPoint(x: Int(Int32(bitPattern: word(4))), y: Int(Int32(bitPattern: word(8))))
             let count = width * height
-            let tables = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> ([UInt32], [UInt32])? in
+            let tables = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> (raw: [UInt32], filled: [UInt32], left: Int, top: Int)? in
                 let runs = bytes.bindMemory(to: UInt8.self).baseAddress!
                 var offset = 24
                 // Validate both planes before allocating from the dimensions in the header.
@@ -330,125 +428,190 @@ struct MapCoverage {
                     return start..<offset
                 }
                 guard let first = plane(), let second = plane(), offset == bytes.count else { return nil }
-                let raw = Self.integral(runs, plane: first, width: width, height: height)
-                let filled = Self.integral(runs, plane: second, width: width, height: height)
-                return (raw, filled)
+                let raw = Self.integral(runs + first.lowerBound, width: width, height: height)
+                let (x, y) = Self.differenceOrigin(runs, first: first, second: second, width: width, height: height)
+                if y == height { return (raw, raw, 0, 0) }
+                // A seed block can now read all four edges from one table.
+                let left = x - x % 8, top = y - y % 8
+                let filled = Self.integral(runs + second.lowerBound, width: width, height: height,
+                                           left: left, top: top, common: raw)
+                return (raw, filled, left, top)
             }
             guard let tables else { return nil }
             self.width = width
             self.height = height
             self.origin = origin
-            self.raw = tables.0
-            self.filled = tables.1
-            self.seeds = Self.centroids(integral: tables.1, width: width, height: height, origin: origin)
+            self.filledLeft = tables.left
+            self.filledTop = tables.top
+            self.raw = tables.raw
+            self.filled = tables.filled
+            self.seeds = Self.centroids(raw: tables.raw, filled: tables.filled, left: tables.left, top: tables.top,
+                                        width: width, height: height, origin: origin)
         }
 
-        /// The plane is validated. Split runs at row boundaries and write the summed-area table directly.
-        private static func integral(_ runs: UnsafePointer<UInt8>, plane: Range<Int>, width: Int, height: Int) -> [UInt32] {
-            let stride = width + 1
-            var table = [UInt32](repeating: 0, count: stride * (height + 1))
+        /// A prefix can differ only if it includes a differing sample. Find the leftmost
+        /// and topmost such sample, including planes encoded with different run boundaries.
+        private static func differenceOrigin(_ runs: UnsafePointer<UInt8>, first: Range<Int>, second: Range<Int>,
+                                            width: Int, height: Int) -> (Int, Int) {
+            if first.count == second.count && memcmp(runs + first.lowerBound, runs + second.lowerBound, first.count) == 0 {
+                return (width, height)
+            }
+            var left = width, top = height
+            var rawRun = first.lowerBound, filledRun = second.lowerBound
+            var rawEnd = 0, filledEnd = 0, position = 0
+            while position < width * height {
+                if position == rawEnd {
+                    rawEnd += Int(runs[rawRun]) | Int(runs[rawRun + 1]) << 8
+                    rawRun += 3
+                }
+                if position == filledEnd {
+                    filledEnd += Int(runs[filledRun]) | Int(runs[filledRun + 1]) << 8
+                    filledRun += 3
+                }
+                let end = min(rawEnd, filledEnd)
+                if runs[rawRun - 1] != runs[filledRun - 1] {
+                    let y = position / width
+                    top = min(top, y)
+                    left = min(left, end > (y + 1) * width ? 0 : position % width)
+                    if left == 0 { break } // later runs cannot lower either bound
+                }
+                position = end
+            }
+            return (left, top)
+        }
+
+        /// Store absolute integral values in the crop. Its top and left edges coincide
+        /// with the complete table and supply the initial column and row sums.
+        private static func integral(_ plane: UnsafePointer<UInt8>, width: Int, height: Int,
+                                     left: Int = 0, top: Int = 0, common: [UInt32] = []) -> [UInt32] {
+            let stride = width - left + 1
+            var table = [UInt32](repeating: 0, count: stride * (height - top + 1))
             table.withUnsafeMutableBufferPointer { buffer in
-                var above = buffer.baseAddress! + 1
-                var x = 0, offset = plane.lowerBound
-                var sum: UInt32 = 0
-                while offset < plane.upperBound {
-                    var remaining = Int(runs[offset]) | Int(runs[offset + 1]) << 8
-                    let alpha = UInt32(runs[offset + 2])
-                    offset += 3
-                    while remaining > 0 {
-                        let length = min(remaining, width - x)
-                        let end = x + length
+                common.withUnsafeBufferPointer { boundary in
+                    var run = plane
+                    var end = Int(run[0]) | Int(run[1]) << 8
+                    var above = buffer.baseAddress!
+                    if top > 0 {
+                        memcpy(above, boundary.baseAddress! + (top * (width + 1) + left), stride * MemoryLayout<UInt32>.stride)
+                    }
+                    var y = top
+                    while y < height {
                         let row = above + stride
-                        if alpha == 0 && sum == 0 {
-                            memcpy(row + x, above + x, length * MemoryLayout<UInt32>.stride)
-                            x = end
-                        } else {
-                            while x < end {
-                                sum += alpha
-                                row[x] = above[x] + sum
-                                x += 1
+                        if left > 0 { row[0] = boundary[(y + 1) * (width + 1) + left] }
+                        var sum = row[0] - above[0]
+                        let start = y * width + left
+                        var x = 1
+                        while x < stride {
+                            let position = start + x - 1
+                            while position >= end {
+                                run += 3
+                                end += Int(run[0]) | Int(run[1]) << 8
+                            }
+                            let stop = min(stride, end - start + 1)
+                            let alpha = UInt32(run[2])
+                            if alpha == 0 && sum == 0 {
+                                memcpy(row + x, above + x, (stop - x) * MemoryLayout<UInt32>.stride)
+                                x = stop
+                            } else {
+                                while x < stop {
+                                    // The validated sample count bounds every prefix to 16M × 255.
+                                    sum &+= alpha
+                                    row[x] = above[x] &+ sum
+                                    x += 1
+                                }
                             }
                         }
-                        remaining -= length
-                        if x == width {
-                            above = row
-                            x = 0
-                            sum = 0
-                        }
+                        above = row
+                        y += 1
                     }
                 }
             }
             return table
         }
 
-        private static func centroids(integral: [UInt32], width: Int,
-                                      height: Int, origin: CGPoint) -> [CGPoint] {
-            let stride = width + 1
+        private static func centroids(raw: [UInt32], filled: [UInt32], left: Int, top: Int,
+                                      width: Int, height: Int, origin: CGPoint) -> [CGPoint] {
+            let fullStride = width + 1, cropStride = width - left + 1
             var seeds: [CGPoint] = []
-            integral.withUnsafeBufferPointer { table in
-                var y = 0
-                while y < height {
-                    let bottom = min(height, y + 8)
-                    let topRow = table.baseAddress! + y * stride
-                    let bottomRow = table.baseAddress! + bottom * stride
-                    var x = 0
-                    while x < width {
-                        let right = min(width, x + 8)
-                        let mass = Int(bottomRow[right] - topRow[right]) - Int(bottomRow[x] - topRow[x])
-                        if mass == (right - x) * (bottom - y) * 255 {
-                            seeds.append(CGPoint(x: origin.x + Double(x + right) * 0.5,
-                                                 y: origin.y + Double(y + bottom) * 0.5))
-                        } else if mass > 32 {
-                            // Start with all mass at the last pixel center. Each interior
-                            // edge shifts the mass on its near side one pixel back.
-                            var sx = (2 * right - 1) * mass
-                            let left = Int(bottomRow[x] - topRow[x])
-                            var edge = x + 1
-                            while edge < right {
-                                sx -= 2 * (Int(bottomRow[edge] - topRow[edge]) - left)
-                                edge += 1
+            raw.withUnsafeBufferPointer { raw in
+                filled.withUnsafeBufferPointer { filled in
+                    var y = 0
+                    while y < height {
+                        let bottom = min(height, y + 8)
+                        var x = 0
+                        while x < width {
+                            let right = min(width, x + 8)
+                            let cropped = y >= top && x >= left
+                            let stride = cropped ? cropStride : fullStride
+                            let topRow = cropped ? filled.baseAddress! + ((y - top) * stride + x - left)
+                                : raw.baseAddress! + (y * stride + x)
+                            let bottomRow = topRow + (bottom - y) * stride
+                            let mass = Int(bottomRow[right - x] - topRow[right - x]) - Int(bottomRow[0] - topRow[0])
+                            if mass == (right - x) * (bottom - y) * 255 {
+                                seeds.append(CGPoint(x: origin.x + Double(x + right) * 0.5,
+                                                     y: origin.y + Double(y + bottom) * 0.5))
+                            } else if mass > 32 {
+                                // Start with all mass at the last pixel center. Each interior
+                                // edge shifts the mass on its near side one pixel back.
+                                var sx = (2 * right - 1) * mass
+                                let left = Int(bottomRow[0] - topRow[0])
+                                var edge = x + 1
+                                while edge < right {
+                                    sx -= 2 * (Int(bottomRow[edge - x] - topRow[edge - x]) - left)
+                                    edge += 1
+                                }
+                                var sy = (2 * bottom - 1) * mass
+                                let top = Int(topRow[right - x] - topRow[0])
+                                var row = topRow + stride
+                                for _ in (y + 1)..<bottom {
+                                    sy -= 2 * (Int(row[right - x] - row[0]) - top)
+                                    row += stride
+                                }
+                                seeds.append(CGPoint(x: origin.x + Double(sx) / Double(2 * mass),
+                                                     y: origin.y + Double(sy) / Double(2 * mass)))
                             }
-                            var sy = (2 * bottom - 1) * mass
-                            let top = Int(topRow[right] - topRow[x])
-                            var row = topRow + stride
-                            for _ in (y + 1)..<bottom {
-                                sy -= 2 * (Int(row[right] - row[x]) - top)
-                                row += stride
-                            }
-                            seeds.append(CGPoint(x: origin.x + Double(sx) / Double(2 * mass),
-                                                 y: origin.y + Double(sy) / Double(2 * mass)))
+                            x = right
                         }
-                        x = right
+                        y = bottom
                     }
-                    y = bottom
                 }
             }
             return seeds
         }
         func contains(_ point: CGPoint) -> Bool {
-            let x = Int(floor(point.x - origin.x)), y = Int(floor(point.y - origin.y))
-            guard x >= 0, y >= 0, x < width, y < height else { return false }
+            let dx = point.x - origin.x, dy = point.y - origin.y
+            guard dx >= 0, dy >= 0, dx < CGFloat(width), dy < CGFloat(height) else { return false }
             let stride = width + 1
-            let value = Int64(raw[(y + 1) * stride + x + 1]) + Int64(raw[y * stride + x])
-                - Int64(raw[y * stride + x + 1]) - Int64(raw[(y + 1) * stride + x])
+            let top = Int(dy) * stride + Int(dx), bottom = top + stride
+            let table = raw
+            let value = (table[bottom + 1] &- table[top + 1]) &- (table[bottom] &- table[top])
             return value >= 32
         }
         func fraction(at point: CGPoint, size: CGSize, filled: Bool) -> CGFloat {
             guard size.width > 0, size.height > 0 else { return 0 }
-            let table = filled ? self.filled : raw
-            // Bilinear interpolation of the integral gives exact partial-cell
-            // area for these constant alpha samples, including fractional zoom.
-            func integral(_ x: CGFloat, _ y: CGFloat) -> Double {
-                let x = max(0, min(CGFloat(width), x - origin.x)), y = max(0, min(CGFloat(height), y - origin.y))
-                let ix = min(width - 1, Int(x)), iy = min(height - 1, Int(y))
-                let fx = Double(x) - Double(ix), fy = Double(y) - Double(iy), stride = width + 1
-                let a = Double(table[iy * stride + ix]), b = Double(table[iy * stride + ix + 1])
-                let c = Double(table[(iy + 1) * stride + ix]), d = Double(table[(iy + 1) * stride + ix + 1])
+            // Clamp each axis once. Interpolating the absolute prefixes preserves fractional-cell areas.
+            let x0 = max(0, min(CGFloat(width), (point.x - size.width / 2) - origin.x))
+            let x1 = max(0, min(CGFloat(width), (point.x + size.width / 2) - origin.x))
+            let y0 = max(0, min(CGFloat(height), (point.y - size.height / 2) - origin.y))
+            let y1 = max(0, min(CGFloat(height), (point.y + size.height / 2) - origin.y))
+            let left = min(width - 1, Int(x0)), right = min(width - 1, Int(x1))
+            let top = min(height - 1, Int(y0)), bottom = min(height - 1, Int(y1))
+            let stride = width + 1
+            let cropStride = stride - filledLeft
+            let cropOffset = filledTop * cropStride + filledLeft
+            func integral(_ x: Int, _ y: Int, _ fx: Double, _ fy: Double) -> Double {
+                let cropped = filled && x >= filledLeft && y >= filledTop
+                let lo = cropped ? y * cropStride + x - cropOffset : y * stride + x
+                let hi = lo + (cropped ? cropStride : stride)
+                let table = cropped ? self.filled : raw
+                let a = Double(table[lo]), b = Double(table[lo + 1])
+                let c = Double(table[hi]), d = Double(table[hi + 1])
                 return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy
             }
-            let x0 = point.x - size.width / 2, x1 = point.x + size.width / 2
-            let y0 = point.y - size.height / 2, y1 = point.y + size.height / 2
-            let area = integral(x1, y1) - integral(x0, y1) - integral(x1, y0) + integral(x0, y0)
+            let fx0 = Double(x0) - Double(left), fx1 = Double(x1) - Double(right)
+            let fy0 = Double(y0) - Double(top), fy1 = Double(y1) - Double(bottom)
+            let area = integral(right, bottom, fx1, fy1) - integral(left, bottom, fx0, fy1)
+                - integral(right, top, fx1, fy0) + integral(left, top, fx0, fy0)
             return max(0, min(1, CGFloat(area / 255) / (size.width * size.height)))
         }
     }

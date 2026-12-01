@@ -19,6 +19,7 @@ let assets = URL(fileURLWithPath: CommandLine.arguments[1])
 try checkSharedVisibility(assets)
 await checkCoverageSelection()
 checkRuns()
+checkSeedTies()
 var output: [[String: Any]] = []
 for source in ["clips", "satellite"] {
 let file = source == "clips" ? "tileCoverage.json" : "satelliteCoverage.json"
@@ -92,13 +93,33 @@ let data = try JSONSerialization.data(withJSONObject:output,options:[.sortedKeys
     MapCoverage.trimCache(keepingRegion: "Wuling", source: "clips", layer: "_l6")
     precondition(unused == nil, "Trimming must release the inactive mask")
     precondition(MapCoverage.Visibility.shared(data: baseData) === active, "Trimming must keep the active mask reusable")
-    let samples = active.width * active.height
-    let retained = 2 * (active.width + 1) * (active.height + 1) * MemoryLayout<UInt32>.stride
-        + active.seeds.count * MemoryLayout<CGPoint>.stride
-    let mib = 1024.0 * 1024.0
-    let savings = String(format: "Wuling mask payload %.2f MiB per instance, %.2f MiB across four shared aliases. One %.2f MiB scratch buffer removed.\\n",
-                         Double(retained) / mib, Double(4 * retained) / mib, Double(samples) / mib)
-    FileHandle.standardError.write(Data(savings.utf8))
+}
+
+// Four equally distant islands exercise stable row and column ordering when
+// an empty viewport projects back toward visible imagery at a fractional zoom.
+static func checkSeedTies() {
+    var data = Data("VIS1".utf8)
+    for word: UInt32 in [0, 0, 24, 24, Float(1).bitPattern] {
+        var value = word.littleEndian
+        withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+    }
+    for _ in 0..<2 {
+        for y in 0..<24 {
+            let alpha: UInt8 = (8..<16).contains(y) ? 0 : 255
+            data.append(contentsOf: [8, 0, alpha, 8, 0, 0, 8, 0, alpha])
+        }
+    }
+    let mask = MapCoverage.Visibility(data: data)!
+    let coverage = MapCoverage(coverage: ["3": ["": ["0": [0, 0]]]], suffixes: [""],
+                               maxNativeZoom: 3, zoomAllowance: 1, alpha: mask)
+    for factor: CGFloat in [1, 1.023, 1.17] {
+        let domain = coverage.domain(viewport: CGSize(width: 4, height: 4), factor: factor)
+        let middle = CGPoint(x: 12, y: 12)
+        let tie = domain.resolve(middle), right = domain.rest(CGPoint(x: 12.001, y: 12))
+        precondition(tie.rest.x < middle.x && tie.rest.x == tie.rest.y && !tie.fallback)
+        precondition(right.x > middle.x && right.y < middle.y)
+        precondition(domain.containsHard(tie.rest) && !domain.containsHard(middle))
+    }
 }
 
 @MainActor static func checkRuns() {
