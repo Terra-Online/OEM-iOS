@@ -10,7 +10,6 @@ struct MapCoverage {
     let extent: CGRect
     /// The app's scale is one quarter of the screen-points-per-map-unit factor.
     let maximumScale: CGFloat
-    private let grid: [Rect]
     private let visible: [CGRect]
     private let visibility: [CGRect]
     let imagery: [CGRect]
@@ -26,10 +25,16 @@ struct MapCoverage {
         maximumScale = CGFloat(pow(2, Double(maxNativeZoom) + Double(zoomAllowance))) / 4
         let rows = Self.rows(coverage[String(maxNativeZoom)] ?? [:], suffixes: suffixes)
         imagery = rows.flatMap { y, spans in spans.map { CGRect(x: $0.left * unit, y: CGFloat(y) * unit, width: ($0.right - $0.left) * unit, height: unit) } }
-        let filled = Self.fillingHoles(rows)
-        visibility = filled.flatMap { y, spans in spans.map { CGRect(x: $0.left * unit, y: CGFloat(y) * unit, width: ($0.right - $0.left) * unit, height: unit) } }
-        visible = Self.rectangles(filled).map { $0.cgRect(multiplier: unit) }
-        grid = Self.rectangles(preserveBays ? Self.relaxedEnvelope(rows) : Self.envelope(rows))
+        // Alpha-backed domains read visibility directly from their integral tables.
+        if alpha == nil {
+            let filled = Self.fillingHoles(rows)
+            visibility = filled.flatMap { y, spans in spans.map { CGRect(x: $0.left * unit, y: CGFloat(y) * unit, width: ($0.right - $0.left) * unit, height: unit) } }
+            visible = Self.rectangles(filled).map { $0.cgRect(multiplier: unit) }
+        } else {
+            visible = []
+            visibility = []
+        }
+        let grid = Self.rectangles(preserveBays ? Self.relaxedEnvelope(rows) : Self.envelope(rows))
         rects = grid.map { $0.cgRect(multiplier: unit) }
         extent = Self.union(rects)
     }
@@ -739,27 +744,40 @@ struct MapCoverage {
         }
         guard !bay.isEmpty else { return hullRows }
 
-        let disk = (-radius...radius).flatMap { y in
-            (-radius...radius).compactMap { x in x * x + y * y <= radius * radius ? (x, y) : nil }
+        let reaches = (-radius...radius).map { dy in
+            Int(sqrt(Double(radius * radius - dy * dy)))
         }
         // Open the empty area with a disk, including the exterior beyond the
         // hull. Cropping first would seal the inlet's mouth into an interior hole.
-        var eroded = [Bool](repeating: true, count: covered.count)
-        for dy in -radius...radius {
-            let reach = Int(sqrt(Double(radius * radius - dy * dy)))
-            for (y, spans) in rows {
-                let rowStart = (y - top + padding + dy) * width
-                for span in spans {
-                    let start = rowStart + Int(span.left) - left + padding - reach
-                    let end = rowStart + Int(span.right) - left + padding + reach
-                    for index in start..<end { eroded[index] = false }
+        var eroded = [UInt8](repeating: 1, count: covered.count)
+        eroded.withUnsafeMutableBufferPointer { buffer in
+            guard let cells = buffer.baseAddress else { return }
+            for dy in -radius...radius {
+                let reach = reaches[dy + radius]
+                for (y, spans) in rows {
+                    let rowStart = (y - top + padding + dy) * width
+                    for span in spans {
+                        let start = rowStart + Int(span.left) - left + padding - reach
+                        let count = Int(span.right - span.left) + 2 * reach
+                        (cells + start).update(repeating: 0, count: count)
+                    }
                 }
             }
         }
+
         var excluded = [Bool](repeating: false, count: hull.count)
-        for cell in bay {
-            // Bay cells have more than one disk radius of exterior padding.
-            excluded[cell] = disk.contains { dx, dy in eroded[cell + dy * width + dx] }
+        eroded.withUnsafeBufferPointer { buffer in
+            guard let cells = buffer.baseAddress else { return }
+            for cell in bay {
+                // The disk has one contiguous interval in each padded row.
+                for dy in -radius...radius {
+                    let reach = reaches[dy + radius]
+                    if memchr(cells + cell + dy * width - reach, 1, 2 * reach + 1) != nil {
+                        excluded[cell] = true
+                        break
+                    }
+                }
+            }
         }
 
         var result: Rows = [:]
