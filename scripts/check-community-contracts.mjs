@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const models = await readFile(path.join(root, 'OEMiOS/Community.swift'), 'utf8');
-const serviceFile = await readFile(path.join(root, 'OEMiOS/CommunityService.swift'), 'utf8');
+const models = await readFile(path.join(root, 'OEMiOS/Community/Community.swift'), 'utf8');
+const serviceFile = await readFile(path.join(root, 'OEMiOS/Community/CommunityService.swift'), 'utf8');
 const service = serviceFile.slice(serviceFile.indexOf('enum CommunityService {'), serviceFile.indexOf('@MainActor @Observable final'));
 const fixture = String.raw`
 import Foundation
@@ -27,7 +27,7 @@ enum OEMAPI {
     static var lastMethod = ""
     static var lastBody: [String: String]?
     static var upload: URLRequest?
-    static func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: String]? = nil) async throws -> T {
+    static func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: String]? = nil, query: [URLQueryItem] = []) async throws -> T {
         lastPath = path; lastMethod = method; lastBody = body
         return try JSONDecoder().decode(T.self, from: Data(#"{"submission":{"id":"created","status":"pending_openai","snapshotId":"snapshot"}}"#.utf8))
     }
@@ -55,7 +55,7 @@ try await CommunityService.comment(point: point, content: "reply", parentID: "pa
 precondition(OEMAPI.lastBody?["parentId"] == "parent" && OEMAPI.lastBody?["poiHash"] == "share-token")
 
 let original = Data([0, 255, 66])
-try await CommunityService.upload(point: point, data: original, mime: "image/heic", filename: "original.heic", caption: "Caption")
+try await CommunityService.upload(point: point, data: original, mime: "image/heic", filename: "original.heic")
 let upload = OEMAPI.upload!
 let body = upload.httpBody!
 let multipart = String(decoding: body, as: UTF8.self)
@@ -63,12 +63,13 @@ precondition(upload.httpMethod == "POST" && upload.url?.path == "/uploads/v1/ima
 precondition(upload.value(forHTTPHeaderField: "Content-Type")!.hasPrefix("multipart/form-data; boundary=OEM-"))
 precondition(multipart.contains("Content-Type: image/heic") && body.range(of: original) != nil)
 precondition(multipart.contains("name=\"markerId\"") && multipart.contains("share-token"))
+precondition(!multipart.contains("name=\"content\""), "The point uploader must send the same multipart fields as Atlos")
 do {
-    try await CommunityService.upload(point: point, data: Data(repeating: 0, count: CommunityService.maximumUploadBytes + 1), mime: "image/png", filename: "large.png", caption: "")
+    try await CommunityService.upload(point: point, data: Data(repeating: 0, count: CommunityService.maximumUploadBytes + 1), mime: "image/png", filename: "large.png")
     preconditionFailure("Oversized image accepted")
 } catch is OEMAPI.Failure {}
 do {
-    try await CommunityService.upload(point: point, data: Data([1]), mime: "text/html", filename: "page.html", caption: "")
+    try await CommunityService.upload(point: point, data: Data([1]), mime: "text/html", filename: "page.html")
     preconditionFailure("Non-image MIME accepted")
 } catch is OEMAPI.Failure {}
 

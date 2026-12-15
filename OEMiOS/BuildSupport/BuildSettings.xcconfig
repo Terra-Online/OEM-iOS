@@ -1,0 +1,3 @@
+// Source-only builds do not require provisioning or non-source runtime inputs.
+OEM_INCLUDE_LOCAL_RUNTIME_ASSETS = NO
+#include? "../../Local.xcconfig"

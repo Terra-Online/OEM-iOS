@@ -41,7 +41,11 @@ xcresult/
 /docs/
 /.agents/
 /.codex/
-/OEMiOS/Resources/
+/OEMiOS/Resources/*
+!/OEMiOS/Resources/PrivacyInfo.xcprivacy
+!/OEMiOS/Resources/Assets.xcassets/
+/OEMiOS/Resources/Assets.xcassets/*
+!/OEMiOS/Resources/Assets.xcassets/Contents.json
 /reports/
 /recordings/
 /screenshots/

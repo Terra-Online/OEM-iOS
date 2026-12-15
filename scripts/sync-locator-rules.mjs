@@ -47,6 +47,22 @@ for(let mask=0;mask<16;mask++) {
 }
 const transformSource = await readFile(path.join(source, 'src/services/endfield/locatorTransform.ts'), 'utf8');
 const transformCode = ts.transpileModule(transformSource.replace(/^import .*;\n/gm,''),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
-const sceneSubregions = new Function('SUBREGION_DICT','exports',transformCode+';return SCENE_ID_TO_SUBREGION_KEY;')(Object.fromEntries(Object.values(regions).flatMap(r=>r.subregions).map(id=>[id,{}])),{});
-await writeFile(path.join(root,'OEMiOS/Resources/Assets/locator-rules.json'), JSON.stringify({scopes,heights,sceneSubregions}));
+const outdoorSource = await readFile(path.join(source, 'src/services/endfield/outdoorMapTransforms.ts'), 'utf8');
+const outdoorModule = {};
+new Function('exports', ts.transpileModule(outdoorSource, {
+  compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
+}).outputText)(outdoorModule);
+const sceneSubregions = new Function('SUBREGION_DICT', 'outdoorMapTransforms', 'exports',
+  transformCode + ';return SCENE_ID_TO_SUBREGION_KEY;',
+)(Object.fromEntries(Object.values(regions).flatMap(r => r.subregions).map(id => [id, {}])),
+  outdoorModule.outdoorMapTransforms, {});
+const areas = new Map((await Promise.all(['VL', 'WL'].map(
+  key => read(`src/data/map/subregionData/${key}.json`),
+))).flat().map(area => [area.id, area]));
+const geometry = Object.fromEntries(Object.entries(regions).map(([id, region]) => [id, {
+  coordZoom: region.coordZoom,
+  subregions: region.subregions,
+  areas: region.subregions.map(id => areas.get(id)).filter(Boolean),
+}]));
+await writeFile(path.join(root,'OEMiOS/Resources/Assets/locator-rules.json'), JSON.stringify({scopes,heights,sceneSubregions,geometry}));
 console.log(`Locator rules: 16 scope combinations match Web; ${Object.keys(heights).length} game heights exported.`);

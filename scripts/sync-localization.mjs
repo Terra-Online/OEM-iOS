@@ -15,6 +15,35 @@ function flatten(object, prefix = '', output = {}) {
   }
   return output;
 }
+// Adapt only the affected Web UI messages, before any runtime substitutions.
+function adaptUI(language, ui) {
+  // Keep the Web document titles and URL placeholders inside one localized paragraph.
+  const links = { provider: '<a href="{link}">{provider}</a>' };
+  for (const [anchor, key] of ui['locator.binding.docsLinks'].matchAll(/<a href="\{(\w+)\}">[^<]+<\/a>/g)) {
+    links[key] = anchor;
+  }
+  ui['app.locator.bindingNotice'] = ui['app.locator.bindingNotice'].replace(/\{(\w+)\}/g, (_, key) => links[key]);
+  delete ui['locator.binding.premise'];
+  delete ui['locator.binding.docsLead'];
+  delete ui['locator.binding.docsLinks'];
+  if (language === 'ja-JP') {
+    ui['sync.done'] = '{times}前にクラウドと同期しました';
+    ui['guide.selectorSelect'] = ui['guide.selectorSelect'].replace('表示・非表示', '表示と非表示');
+    ui['guide.scale'] = ui['guide.scale'].replace('拡大・縮小できます', '拡大や縮小ができます');
+    ui['guide.mobile.locator'] = ui['guide.mobile.locator'].replace('オン・オフ', 'オンとオフ');
+    ui['idcard.profile.noteNickname'] = ui['idcard.profile.noteNickname'].replaceAll('・', '、');
+  } else if (language === 'ko-KR') {
+    ui['sync.done'] = '{times} 전에 클라우드 동기화 완료';
+  } else if (language === 'zh-CN' || language === 'zh-HK') {
+    ui['userHub.pointSeparator'] = '、';
+  } else if (language === 'el-GR') {
+    for (const key of ['language.fyi', 'storage.policy', 'guide.filterList', 'guide.mobile.locator']) {
+      ui[key] = ui[key].replace(/\u00b7 (\p{Ll})/u, (_, first) => '. ' + first.toLocaleUpperCase(language));
+    }
+  }
+}
+// App-only controls share the bundled lookup and English fallback contract.
+const appUI = JSON.parse(await readFile(path.join(root, 'scripts/localization/app-ui.json'), 'utf8'));
 const fallback = flatten(await read('locale/data/ui/en-US.json'));
 const userHubFallback = flatten((await read('../apps/user-hub/src/locale/data/ui/en-US.json')).userHub, 'userHub');
 const catalogs = {};
@@ -23,6 +52,8 @@ for (const language of SUPPORTED_LANGS) {
   catalogs[language] = {
     ui: {
       ...fallback,
+      ...appUI['en-US'],
+      ...(appUI[language] ?? {}),
       ...flatten(await read(`locale/data/ui/${language}.json`)),
       ...userHubFallback,
       ...flatten((await read(`../apps/user-hub/src/locale/data/ui/${language}.json`)).userHub, 'userHub'),
@@ -31,13 +62,14 @@ for (const language of SUPPORTED_LANGS) {
     region: flatten(await read(`locale/data/region/${contentLanguage}.json`)),
     contentLanguage,
   };
+  adaptUI(language, catalogs[language].ui);
 }
 await mkdir(destination, { recursive: true });
 await writeFile(path.join(destination, 'localization.json'), JSON.stringify({
   languages: SUPPORTED_LANGS.map(id => ({ id, label: LANG_NATIVE_LABELS[id], code: getLangDisplayCode(id), full: FULL_LANGS.includes(id) })),
   catalogs,
 }));
-for (const name of ['UD_ShinGo/UDShinGo_JP_DB.otf', 'UD_ShinGo/UDShinGo_HK_DB.ttf', 'Fedra/FedraSansPro-Book.ttf']) {
+for (const name of ['UD_ShinGo/UDShinGo_JP_DB.otf', 'UD_ShinGo/UDShinGo_JP_M.otf', 'UD_ShinGo/UDShinGo_HK_DB.ttf', 'Fedra/FedraSansPro-Book.ttf']) {
   await cp(path.join(source, 'assets/fonts_original', name), path.join(destination, 'Fonts', path.basename(name)));
 }
 // The web registers overlapping PostScript names as separate CSS faces. Give the

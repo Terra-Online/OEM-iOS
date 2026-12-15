@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const models = await readFile(path.join(root, 'OEMiOS/Community.swift'), 'utf8');
-const service = await readFile(path.join(root, 'OEMiOS/CommunityService.swift'), 'utf8');
-const routing = (await readFile(path.join(root, 'OEMiOS/Routing.swift'), 'utf8')).split('extension MapState')[0];
+const models = await readFile(path.join(root, 'OEMiOS/Community/Community.swift'), 'utf8');
+const service = await readFile(path.join(root, 'OEMiOS/Community/CommunityService.swift'), 'utf8');
+const routing = (await readFile(path.join(root, 'OEMiOS/App/Routing.swift'), 'utf8')).split('extension MapState')[0];
 const transport = String.raw`
 import Foundation
 enum Catalog { struct Point { let id: String; let token: String?; let type: String } }
@@ -26,11 +26,22 @@ enum OEMAPI {
     @TaskLocal static var anonymous = false
     static func withAnonymous<T>(operation: () async throws -> T) async rethrows -> T { try await $anonymous.withValue(true, operation: operation) }
     struct Empty: Decodable {}
-    struct Failure: Decodable, Error { let message: String }
+    struct Failure: Decodable, Error { let message: String; var status: Int? = nil; var code: String? = nil }
     static let base = URL(string:"http://localhost:8787")!
     @MainActor static func request<T: Decodable>(_ path: String, method: String = "GET", body: [String:String]? = nil, query: [URLQueryItem] = []) async throws -> T {
+        if path == "uploads/v1/images" {
+            precondition(query.filter { $0.name == "markerId" }.count == 1)
+            precondition(query.contains { $0.name == "view" && $0.value == "detail" })
+            precondition(!query.contains { $0.name == "publicOnly" || $0.name == "markerIds" })
+            precondition(query.contains { $0.name == "includeMine" && $0.value == "1" } == !anonymous)
+        }
         if anonymous {
-            precondition(query.contains { $0.name == "publicOnly" && $0.value == "1" }, "Anonymous list omitted publicOnly")
+            precondition(Access.owner == nil, "Anonymous fallback inherited the other identity")
+            if path == "uploads/v1/comments" {
+                precondition(query.contains { $0.name == "publicOnly" && $0.value == "1" }, "Anonymous list omitted publicOnly")
+            } else if path != "uploads/v1/images" {
+                precondition(path.hasPrefix("uploads/v1/comments/") && query.map(\.name) == ["markerId"], "Unexpected anonymous context request")
+            }
             Network.anonymousReads += 1
         } else {
             precondition(Access.owner != nil, "Authenticated read escaped withSession")
@@ -46,8 +57,11 @@ enum OEMAPI {
     static var anonymousReads = 0
     static var authenticatedReads = 0
     static var heldMarker: String?
+    static var heldDetail: String?
+    static var pendingThreshold = 2
     static var suffix = "first"
     static var partial = false
+    static var viewerError: Int?
     static var commentsFail = false
     static var pending: [(Data, CheckedContinuation<Data, Error>)] = []
     static var waiters: [CheckedContinuation<Void, Never>] = []
@@ -56,21 +70,26 @@ enum OEMAPI {
         let result: [String: Any]
         if path == "uploads/v1/images" {
             let item = ["id":"image-" + marker + "-" + suffix, "url":"https://example.com/picture"]
-            if query.contains(where: { $0.name == "publicOnly" && $0.value == "1" }) { result = ["items":[item], "partial":partial] }
-            else { result = ["images":["items":[item], "partial":partial], "mine": partial ? ["error":["code":"READ_FAILED", "status":503, "message":"Mine failed"]] : ["items":[]]] }
+            if OEMAPI.anonymous { result = ["items":[item], "partial":partial] }
+            else if let viewerError { throw OEMAPI.Failure(message:"Image access failed", status:viewerError) }
+            else { result = ["images":["items":[item], "partial":partial], "mine": partial ? ["error":["code":"READ_FAILED", "status":503, "message":"Mine failed"]] : ["items":[["id":"private","url":"https://example.com/mine"]]]] }
+        } else if path.hasPrefix("uploads/v1/comments/"), path != "uploads/v1/comments/mine" {
+            let target = String(path.split(separator: "/").last!)
+            let node = ["type": "comment", "id": target, "markerId": marker, "status": "active", "content": "Visible reply"]
+            result = ["item": ["targetId": target, "path": [node], "replies": [], "repliesTruncated": false]]
         } else { result = ["items":[]] }
         let data = try JSONSerialization.data(withJSONObject: result)
-        if marker == heldMarker {
+        if marker == heldMarker || heldDetail.map({ path == "uploads/v1/comments/" + $0 }) == true {
             return try await withCheckedThrowingContinuation { continuation in
                 pending.append((data, continuation))
-                if pending.count >= 2 { waiters.forEach { $0.resume() }; waiters = [] }
+                if pending.count >= pendingThreshold { waiters.forEach { $0.resume() }; waiters = [] }
             }
         }
         if commentsFail && path == "uploads/v1/comments" { throw URLError(.cannotConnectToHost) }
         return data
     }
     static func waitUntilReadsArePending() async {
-        if pending.count >= 2 { return }
+        if pending.count >= pendingThreshold { return }
         await withCheckedContinuation { waiters.append($0) }
     }
     static func release(cancelled: Bool = false) {
@@ -108,6 +127,21 @@ const tests = String.raw`
     precondition(state.images.map(\.id) == ["image-B-fresh"] && state.commentError != nil, "Comments failure erased successful images")
     Network.commentsFail = false
 
+    precondition(state.mine.map(\.id) == ["private"])
+    for code in [401, 403, 503] {
+        let reads = Network.anonymousReads
+        Network.viewerError = code
+        Network.suffix = "retry-\(code)"
+        await state.load(point:b, account:account)
+        if code == 503 {
+            precondition(Network.anonymousReads == reads && state.imageError != nil)
+        } else {
+            precondition(Network.anonymousReads == reads + 1 && state.imageError == nil && state.mine.isEmpty)
+            precondition(state.images.map(\.id) == ["image-B-retry-\(code)"])
+        }
+    }
+    Network.viewerError = nil
+
     // Same marker, different session: old cancellation cannot set the new session error.
     let oldSession = Task { await state.load(point:a, account:account) }
     await Network.waitUntilReadsArePending()
@@ -120,15 +154,37 @@ const tests = String.raw`
     precondition(state.images.map(\.id) == ["image-A-new-session"])
     precondition(state.imageError == nil && state.commentError == nil && !state.loading)
     let oldIdentity = account.sessionID
+    let anonymousBeforeLogout = Network.anonymousReads
     account.sessionID = UUID(); account.user = nil
     await state.load(point:b, account:account)
-    precondition(Network.anonymousReads == 2 && Network.authenticatedReads > 0)
+    precondition(Network.anonymousReads == anonymousBeforeLogout + 2 && Network.authenticatedReads > 0)
     precondition(state.images.map(\.id) == ["image-B-new-session"])
     do {
         try await account.withSession(expected: oldIdentity) { preconditionFailure("Old identity entered operation") }
     } catch is CancellationError {} catch { preconditionFailure("Unexpected identity error") }
+
+    Network.pendingThreshold = 1
+    let oldTarget = ContentTarget(kind: .comment, id: "held")
+    let currentTarget = ContentTarget(kind: .comment, id: "current")
+    Network.heldDetail = oldTarget.id
+    let stalePointTarget = Task { await state.reveal(oldTarget, point: b, account: account) }
+    await Network.waitUntilReadsArePending()
+    await state.load(point: a, account: account)
+    await state.reveal(currentTarget, point: a, account: account)
+    Network.release()
+    await stalePointTarget.value
+    precondition(state.hasFocus(matching: currentTarget), "A late target replaced the new point's comment")
+
+    let staleSessionTarget = Task { await state.reveal(oldTarget, point: a, account: account) }
+    await Network.waitUntilReadsArePending()
+    account.sessionID = UUID()
+    await state.load(point: a, account: account)
+    await state.reveal(currentTarget, point: a, account: account)
+    Network.release()
+    await staleSessionTarget.value
+    precondition(state.hasFocus(matching: currentTarget), "A late target replaced the new session's comment")
     state.cancel()
-    print("Passed late-point responses, partial section preservation, independent errors and account-switch cancellation")
+    print("Passed late point and target responses, partial section preservation, independent errors and account-switch cancellation")
 }
 await run()
 `;
