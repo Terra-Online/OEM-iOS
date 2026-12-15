@@ -5,11 +5,12 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const source = await readFile(path.join(root, 'OEMiOS/Views/CommentContent.swift'), 'utf8');
+const source = await readFile(path.join(root, 'OEMiOS/Community/CommentContent.swift'), 'utf8');
 const parser = source.slice(source.indexOf('indirect enum CommentInline'), source.indexOf('\nstruct CommunityContent:'));
 const { getCommentLength } = await import(pathToFileURL(path.join(root, '../Bayes/src/services/ugc/contract/commentContent.ts')));
 const inputs = [
   'Plain text', '中文与😀', '<script>alert(1)</script>', ':sns_001:', ':sns_038:', ':sns_039:',
+  '||first **bold**\n[link](https://example.com) :sns_001:||', '[||shortcut||](https://example.com)',
   '**bold**', '__underline__', '*italic*', '***both***', '~~strike~~', '||hidden||',
   '`code :sns_001:`', '**bold *:sns_001:***', '**bold :sns_001:**',
   '[safe](https://example.com)', '[mail](mailto:test@example.com)', '[relative](/map)',
@@ -35,7 +36,32 @@ for unsafe in ["javascript:alert(1)", "data:text/html,test", "file:///etc/passwd
 }
 precondition(CommentInline.safeURL("https://oem.re/path") != nil)
 precondition(CommentInline.safeURL("/map")?.host == "oem.re")
-print("Passed \(cases.count) comment source-length cases against Bayes and safe-link policy")
+let source = "||**hidden**\n[__note__](https://secret.example) :sns_001:|| [open](https://public.example) ||other||"
+let parsed = CommentInline.parse(source)
+var measured: [Int: [CommentInline]] = [:]
+let hidden = CommentPresentation.visible(parsed, revealed: []) { measured[$0] = $1 }
+guard hidden.count == 5, case .concealed(0) = hidden[0], case .concealed(1) = hidden[4],
+      case .link("https://public.example", _) = hidden[2] else {
+    preconditionFailure("A concealed run leaked or an ordinary link was disabled")
+}
+precondition(CommentPresentation.replyPreview(source) == "… open …")
+let partial = CommentPresentation.visible(parsed, revealed: [0])
+guard case .format("||", let children) = partial[0], case .concealed(1) = partial[4],
+      children.count == 5, case .format("**", _) = children[0], case .text("\n", _) = children[1],
+      case .link("https://secret.example", let label) = children[2],
+      case .format("__", _) = label.first, case .emoji("001") = children[4] else {
+    preconditionFailure("Revealing one spoiler must restore its full layout and leave the other concealed")
+}
+precondition(measured.count == 2 && measured[0]?.map(\.sourceCount) == children.map(\.sourceCount))
+let nested = "[**a||secret||b||second||**](https://private.example)"
+let nestedNodes = CommentInline.parse(nested)
+precondition(CommentPresentation.replyPreview(nested) == "a…b…")
+guard case .format("**", let inner) = CommentPresentation.visible(nestedNodes, revealed: [1]).first,
+      case .concealed(0) = inner[1],
+      case .link("https://private.example", _) = CommentPresentation.visible(nestedNodes, revealed: [0, 1]).first else {
+    preconditionFailure("A formatted enclosing link must wait for every concealed section")
+}
+print("Passed \(cases.count) comment source-length cases against Bayes, safe links and spoiler projection")
 `);
   execFileSync('swift', [script, fixture], { stdio: 'inherit' });
 } finally { await rm(directory, { recursive: true, force: true }); }

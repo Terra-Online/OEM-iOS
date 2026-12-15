@@ -8,13 +8,13 @@ const dir = await mkdtemp(path.join(tmpdir(), 'oem-map-state-'));
 try {
   // The state and catalog are production code; only unrelated UI dependencies
   // are substituted so persistence checks run without launching the app.
-  const source = (await readFile(path.join(root, 'OEMiOS/MapState.swift'), 'utf8')).split('\nstruct Localization:')[0];
+  const source = (await readFile(path.join(root, 'OEMiOS/Map/MapState.swift'), 'utf8')).split('\nstruct Localization:')[0];
   await writeFile(path.join(dir, 'State.swift'), source + `
-struct MarkerTarget {}
-struct MapCoverage { var maximumScale: CGFloat = 1; static func load(region: String, source: String, layer: String) -> Self { Self() } }
+enum MapCoverage { static func zoomAllowance(for region: String) -> CGFloat { region == "Valley_4" || region == "Wuling" ? 1.5 : 1 } }
 extension MapState { struct Messages { let game: [String:String] = [:] }; var messages: Messages { Messages() } }
 `);
   const binary = path.join(dir, 'check');
-  execFileSync('swiftc', ['-O', '-parse-as-library', path.join(dir, 'State.swift'), path.join(root, 'scripts/check-marker-state.swift'), '-o', binary], { stdio: 'inherit' });
+  execFileSync('swiftc', ['-O', '-parse-as-library', path.join(dir, 'State.swift'), path.join(root, 'OEMiOS/App/Routing.swift'),
+    path.join(root, 'scripts/check-marker-state.swift'), '-o', binary], { stdio: 'inherit' });
   execFileSync(binary, [path.join(root, 'OEMiOS/Resources/Assets/catalog.json')], { stdio: 'inherit' });
 } finally { await rm(dir, { recursive: true, force: true }); }

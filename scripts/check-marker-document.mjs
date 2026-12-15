@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const source = await readFile(path.join(root, 'OEMiOS/Views/AppPanels.swift'), 'utf8');
+const source = await readFile(path.join(root, 'OEMiOS/Shared/AppPanels.swift'), 'utf8');
 const begin = source.indexOf('private struct MarkerDocument:');
-const end = source.indexOf('private struct SupportPanel:', begin);
+const end = source.indexOf('\n}', begin);
 if (begin < 0 || end < 0) throw new Error('MarkerDocument source boundary changed');
 const directory = await mkdtemp(path.join(tmpdir(), 'oem-document-contract-'));
 try {
@@ -18,7 +18,7 @@ try {
 import SwiftUI
 import UniformTypeIdentifiers
 import CoreFoundation
-${source.slice(begin, end)}
+${source.slice(begin, end + 2)}
 @main struct Check {
     static func main() throws {
         let document = MarkerDocument(collected: ["collected", "unknown-cloud-id"], filters: ["crate_i"], highlighted: ["highlighted"])

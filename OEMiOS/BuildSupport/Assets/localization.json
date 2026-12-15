@@ -1,0 +1,20 @@
+{
+  "languages": [
+    {
+      "id": "en-US",
+      "label": "English",
+      "code": "en-US",
+      "full": false
+    }
+  ],
+  "catalogs": {
+    "en-US": {
+      "ui": {
+        "meta.title": "Open Endfield Map"
+      },
+      "game": {},
+      "region": {},
+      "contentLanguage": "en-US"
+    }
+  }
+}

@@ -6,14 +6,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const services = await readFile(path.join(root, 'OEMiOS/Community.swift'), 'utf8');
-const panels = await readFile(path.join(root, 'OEMiOS/Views/CommunityViews.swift'), 'utf8');
+const services = await readFile(path.join(root, 'OEMiOS/Community/Community.swift'), 'utf8');
+const panels = await readFile(path.join(root, 'OEMiOS/Community/CommunityViews.swift'), 'utf8');
 const comment = services.match(/^    struct Comment: Decodable, Identifiable \{[\s\S]*?^    }/m)?.[0];
 const batch = services.match(/^    struct Batch<T: Decodable>[^\n]+/m)?.[0];
 const tree = panels.match(/^private enum CommentTree \{[\s\S]*?^}/m)?.[0];
 if (!comment || !batch || !tree) throw new Error('Production comment declarations were not found');
 const base = process.env.OEM_API_BASE ?? 'http://localhost:8787';
-const response = await fetch(new URL('/uploads/v1/comments?markerId=23400250001', base));
+const response = await fetch(new URL('/uploads/v1/comments?markerId=23400250001&scope=test&limit=50&replyLimit=10&publicOnly=1', base));
 if (!response.ok) throw new Error(`Local comments returned HTTP ${response.status}`);
 const payload = await response.json();
 if (!Array.isArray(payload.items) || payload.partial) throw new Error('Expected a complete local comment tree');
@@ -42,6 +42,16 @@ precondition(openRows[2].comment.replies.isEmpty && openRows[2].comment.score ==
 precondition(CommentTree.display(synthetic, collapsed: ["hidden"]).count == 3, "Hidden connectors must not hide descendants")
 precondition(CommentTree.display(synthetic, collapsed: ["child"]).map(\.id) == ["hidden", "child"])
 precondition(CommentTree.display(synthetic, collapsed: []).count == 3, "Expanding should restore descendants")
+
+private let branches = try decoder.decode(OEMAPI.Batch<OEMAPI.Comment>.self, from: Data(#"{"items":[{"id":"root","replies":[{"id":"first","replies":[{"id":"nested","replies":[{"id":"capped"}]}]},{"id":"second"}]},{"id":"unrelated"}]}"#.utf8)).items!
+private let branchRows = CommentTree.display(branches, collapsed: [])
+precondition(branchRows.map(\.depth) == [0, 1, 2, 2, 1, 0], "The Web depth limit must not remove descendants")
+precondition(branchRows[0].opensReplyBranch && branchRows[1].opensReplyBranch)
+precondition(branchRows[2].continuationLevels == [1] && branchRows[2].continuesAtDepth && !branchRows[2].opensReplyBranch)
+precondition(branchRows[3].continuationLevels == [1] && !branchRows[3].continuesAtDepth)
+precondition(branchRows[5].continuationLevels.isEmpty && !branchRows[5].opensReplyBranch, "A guide must stop before the next top-level thread")
+private let collapsedRows = CommentTree.display(branches, collapsed: ["first"])
+precondition(collapsedRows.map(\.id) == ["root", "first", "second", "unrelated"] && !collapsedRows[1].opensReplyBranch)
 
 // Absent optional metadata is allowed, but missing identity remains an error.
 private let minimal = try decoder.decode(OEMAPI.Comment.self, from: Data(#"{"id":"minimal","author":null}"#.utf8))

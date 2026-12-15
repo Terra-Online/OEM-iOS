@@ -16,7 +16,41 @@ final class CountingDefaults: UserDefaults, @unchecked Sendable {
         let defaults = CountingDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let map = MapState(defaults: defaults, catalog: catalog)
+        let collectibles = catalog.points.values.joined().filter { map.isCollectible($0) }
+        let types = Dictionary(grouping: collectibles, by: \.type)
+        let singles = types.values.filter { $0.count == 1 }.map { $0[0] }
+        precondition(!singles.isEmpty && singles.allSatisfy { map.detailProgress(for: $0) == nil },
+                     "A unique point needs only its collection toggle")
+        let unique = singles[0]
+        map.toggleCollected(unique)
+        precondition(map.isCollected(unique) && map.detailProgress(for: unique) == nil)
+        let localSingle = map.points.first { candidate in
+            guard let group = types[candidate.type], group.count > 1 else { return false }
+            return group.filter { $0.subregion == candidate.subregion }.count == 1
+        }!
+        precondition(map.detailProgress(for: localSingle)?.last?.total == 1,
+                     "One in this subregion still needs progress when the type exists elsewhere")
         let point = catalog.points["Valley_4"]!.first { $0.type == "crate_i" }!
+        let allCrates = catalog.points.values.joined().filter { $0.type == point.type }
+        let localCrates = map.points.filter { $0.type == point.type }
+        let nearbyCrates = localCrates.filter { $0.subregion == point.subregion }
+        let sample = Set(allCrates.enumerated().compactMap { $0.offset.isMultiple(of: 3) ? $0.element.id : nil })
+        let complete = Set(catalog.points.values.joined().map(\.id))
+        for (region, index) in map.regionPointIndex {
+            for ids in [Set<String>(), sample, complete] {
+                let expected = Set(catalog.points[region]!.filter { ids.contains($0.id) && map.isCollectible($0) }.map(\.id))
+                var seen: Set<String> = []
+                index.forEachCollected(in: ids) { precondition(seen.insert($0.id).inserted) }
+                precondition(seen == expected)
+            }
+        }
+        map.replaceCollected(sample.union(["unknown-future-id"]))
+        let expected = [allCrates, localCrates, nearbyCrates].map { points in
+            ProgressCount(collected: points.filter { sample.contains($0.id) }.count, total: points.count)
+        }
+        precondition(map.detailProgress(for: point) == expected,
+                     "Indexed world, region and subregion counts must match the raw catalog")
+        map.replaceCollected([])
         let group = catalog.groups.max { $0.items.count < $1.items.count }!
         map.clusterEnabled = false
         defaults.writes = 0
@@ -51,7 +85,21 @@ final class CountingDefaults: UserDefaults, @unchecked Sendable {
         restored.selectSubregion(area.id, in: "Wuling")
         precondition(restored.region == "Wuling" && restored.currentSubregion == area.id && restored.cameraTarget?.zoom == 1, "Subregion uses source center and zoom")
         precondition(restored.cameraTarget?.x == area.x && restored.cameraTarget?.y == area.y)
+        restored.setSelected(point.type, selected: false)
+        let revision = restored.detailNavigationRevision
+        let target = ContentTarget(kind: .comment, id: "comment-1")
+        defaults.writes = 0
+        precondition(!restored.openMarker("missing") && defaults.writes == 0)
+        precondition(restored.openMarker(point.id, content: target))
+        precondition(restored.region == "Valley_4" && restored.cameraTarget?.region == "Valley_4" && restored.detail?.id == point.id)
+        precondition(restored.navigationTarget?.content == target && restored.detailNavigationRevision == revision + 1)
+        precondition(defaults.writes == 1, "Cross-region navigation saves the final state once")
+        let opened = MapState(defaults: defaults, catalog: catalog)
+        precondition(opened.region == restored.region && opened.currentSubregion == point.subregion && opened.selected.contains(point.type))
+        defaults.writes = 0
         restored.show(point)
+        precondition(restored.navigationTarget == nil && restored.detailNavigationRevision == revision + 2 && defaults.writes == 1,
+                     "Opening the same point from search clears the deep link and reveals details again")
         precondition(restored.currentSubregion == point.subregion && restored.cameraTarget?.zoom == 3, "Point navigation updates region scope and target zoom")
         precondition(!restored.highlighted.contains(point.id), "Navigation focus must not simulate a click")
         restored.clickMarker(point)
@@ -116,6 +164,12 @@ final class CountingDefaults: UserDefaults, @unchecked Sendable {
         alwaysSaving.labelsEnabled = true
         alwaysSaving.categoryExpansion = ["collection": true, "exploration": false]
         alwaysSaving.moveCategory("collection", before: "exploration")
+        let firstOrder = alwaysSaving.orderedCategories.map(\.id)
+        alwaysSaving.moveCategory("collection", to: firstOrder.last!)
+        precondition(alwaysSaving.categoryOrder == firstOrder.filter { $0 != "collection" } + ["collection"],
+                     "Moving down must insert after the target, including the bottom slot")
+        alwaysSaving.moveCategory("collection", to: "exploration")
+        precondition(alwaysSaving.categoryOrder == firstOrder, "Moving up must insert before the target")
         alwaysSaving.saveViewport(scale: 3, offset: CGSize(width: -20, height: 40), in: "Wuling")
         alwaysSaving.saveViewport(scale: 4, offset: CGSize(width: 80, height: -160))
         let saved = try JSONSerialization.jsonObject(with: defaults.data(forKey: "mapState")!) as! [String: Any]
@@ -129,6 +183,41 @@ final class CountingDefaults: UserDefaults, @unchecked Sendable {
         precondition(roundTrip.clusterEnabled && !roundTrip.boundaryEnabled && roundTrip.labelsEnabled, "Manual trigger changes must persist")
         precondition(roundTrip.categoryExpansion == alwaysSaving.categoryExpansion && roundTrip.categoryOrder == alwaysSaving.categoryOrder, "Sidebar expansion and order changes must persist")
         precondition(roundTrip.viewports.count == 2 && roundTrip.viewports["Wuling"]?.scale == 3 && roundTrip.viewports["Wuling"]?.x == -20 && roundTrip.viewports["Wuling"]?.y == 40 && roundTrip.viewports["Valley_4"]?.scale == 4 && roundTrip.viewports["Valley_4"]?.x == 80 && roundTrip.viewports["Valley_4"]?.y == -160, "Camera changes must persist for explicit and current regions")
-        print("PASS: tap cycle, batch persistence, manual clustering, legacy false-preference migration, all saved fields, unknown progress and account ownership")
+        let nonCollectiblePoints = ["natural", "combat", "facility"].map { category in
+            let types = Set(catalog.items.filter { $0.category == category }.map(\.id))
+            return catalog.points["Valley_4"]!.first { types.contains($0.type) }!
+        }
+        let priorProgress = roundTrip.collected
+        roundTrip.replaceHighlighted([])
+        for marker in nonCollectiblePoints {
+            precondition(!roundTrip.isCollectible(marker))
+            let revision = roundTrip.detailNavigationRevision
+            roundTrip.clickMarker(marker)
+            precondition(roundTrip.highlighted == [marker.id] && roundTrip.collected == priorProgress, "First tap only highlights")
+            precondition(roundTrip.detail?.id == marker.id && roundTrip.detailNavigationRevision == revision + 1
+                         && roundTrip.selected.contains(marker.type), "Tap still opens detail and selects the type")
+            defaults.writes = 0
+            roundTrip.toggleCollected(marker)
+            precondition(roundTrip.highlighted == [marker.id] && roundTrip.collected == priorProgress && defaults.writes == 0,
+                         "Collect action is a no-op")
+            roundTrip.clickMarker(marker)
+            precondition(roundTrip.highlighted.isEmpty && roundTrip.collected == priorProgress, "Second tap clears only the highlight")
+        }
+
+        let legacyIDs = Set(nonCollectiblePoints.map(\.id))
+        roundTrip.mergeCollected(legacyIDs)
+        let synced = MapState(defaults: defaults, catalog: catalog)
+        for marker in nonCollectiblePoints {
+            precondition(!synced.isCollected(marker) && synced.detailProgress(for: marker) == nil,
+                         "Legacy IDs do not count toward iOS progress")
+            synced.clickMarker(marker)
+            precondition(synced.highlighted == [marker.id] && !synced.isCollected(marker), "Legacy IDs still allow highlights")
+            synced.toggleCollected(marker)
+            synced.clickMarker(marker)
+            precondition(synced.highlighted.isEmpty, "Second tap clears the highlight even with a legacy ID")
+        }
+        let syncedReload = MapState(defaults: defaults, catalog: catalog)
+        precondition(syncedReload.collected == priorProgress.union(legacyIDs), "Non-collectible Web IDs survive interactions and persistence")
+        print("PASS: collectible tap cycle, non-collectible highlight toggles, batch persistence, manual clustering, legacy migration, saved fields, lossless Web progress and account ownership")
     }
 }

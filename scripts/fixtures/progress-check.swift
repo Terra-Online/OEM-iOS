@@ -5,6 +5,7 @@ import Foundation
   let manifest=URL(fileURLWithPath:CommandLine.arguments[1])
   let sync=ProgressSync(defaults:defaults,archiveManifestURL:manifest)
   let map=MapState(), account=AccountState()
+  precondition(sync.automaticSync(for: account))
   var pointIDs:Set<String>=[],archiveIDs:Set<String>=[]
   var revisions=["progress/v1":"0","progress/v1/archive":"0"]
   var bodies:[Data]=[], fail=true
@@ -31,6 +32,7 @@ import Foundation
   map.collected=["a"];map.readArchives=["doc"]
   await sync.synchronize(map:map,account:account)
   precondition(sync.error != nil && pointIDs==["a"])
+  sync.setAutomaticSync(false, map: map, account: account)
   await sync.synchronize(map:map,account:account)
   precondition(sync.error==nil && bodies.count==2 && bodies[0]==bodies[1],"Lost-response retry must replay identical bytes")
   precondition(archiveIDs==["doc"] && map.collected==["a"])
@@ -53,14 +55,8 @@ import Foundation
   let namespaceConflict=ProgressSync.Conflict(source:.cloud,local:.init(points:["same"],archives:["same"]),remote:.init(points:[],archives:[]),remoteUpdatedAt:nil)
   precondition(namespaceConflict.mergedCount==2,"Marker and archive IDs must not collapse across namespaces")
   sync.resetSession()
-  OEMAPI.handler={path,_,_ in
-   precondition(path=="sync/v1/official")
-   return Data(#"{"pointIds":["official"],"timestamp":"2026-11-13T00:00:00Z"}"#.utf8)
-  }
-  let beforeArchives=map.readArchives
-  await sync.importOfficial(map:map,account:account)
-  precondition(sync.conflict?.source == .official && sync.conflict?.remote.points==["official"])
-  precondition(map.readArchives==beforeArchives && sync.conflict?.remote.archives==beforeArchives)
+  let locator=LocatorState(defaults:defaults)
+  try await bindingChecks(map:map,account:account,locator:locator,sync:sync)
   // An A→B→A session generation invalidates the older in-flight operation even
   // though the visible UID is equal again.
   sync.resetSession();account.user = .init(uid:"test");account.sessionID=UUID()
@@ -83,7 +79,7 @@ import Foundation
   var advanced=false
   OEMAPI.handler={path,_,_ in
    if path.hasSuffix("/manifest"){return Data("{}".utf8)}
-   if path.hasSuffix("/sync"){advanced=true;throw OEMAPI.Failure(status:409)}
+   if path.hasSuffix("/sync"){advanced=true;throw OEMAPI.Failure(message:"conflict",status:409)}
    let archive=path.contains("/archive/")
    return try JSONSerialization.data(withJSONObject:["progress":["revision":advanced ? "2":"0",archive ? "archiveIndexHash":"markerIndexHash":archive ? "ah":"mh",archive ? "archiveIds":"pointIds":(!archive && advanced) ? ["b"]:[],"retainedPointIds":[]]])
   }
@@ -102,12 +98,149 @@ import Foundation
   credentialGate!.resume();await delayedSync.value
   precondition(sent==0,"Old sync borrowed the new identity before sending")
   credentialGate=nil
-  let delayedOfficial=Task{await sync.importOfficial(map:map,account:account)}
+  let delayedOfficial=Task{await sync.importOfficial(map:map,account:account,locator:locator)}
   while credentialGate==nil {await Task.yield()}
   sync.resetSession();account.sessionID=UUID()
   credentialGate!.resume();await delayedOfficial.value
   precondition(sent==0,"Old official import borrowed the new identity")
   OEMAPI.beforeCredentials=nil
   print("ProgressSync passed: exact pending replay, both namespaces, conflict choice, retained IDs, concurrent edits account ownership and A→B→A stale completion; credential-race sync/official sends rejected")
+  try await automaticSyncChecks(manifest)
+  try await reachabilityRecoveryCheck(manifest)
+ }
+
+ @MainActor static func automaticSyncChecks(_ manifest: URL) async throws {
+  let suite = "test.progress.automatic." + UUID().uuidString
+  let defaults = UserDefaults(suiteName: suite)!
+  defer { defaults.removePersistentDomain(forName: suite) }
+  let account = AccountState()
+  let map = MapState()
+  let sync = ProgressSync(defaults: defaults, archiveManifestURL: manifest)
+  let origin = OEMAPI.base
+  defer { OEMAPI.base = origin; sync.resetSession() }
+  var runs = 0
+  var heldManifest: CheckedContinuation<Void, Never>?
+  var hold = false
+  OEMAPI.handler = { path, _, _ in
+   if path == "progress/v1/manifest" {
+    runs += 1
+    if hold { await withCheckedContinuation { heldManifest = $0 } }
+   }
+   if path.hasSuffix("/manifest") { return Data("{}".utf8) }
+   if path.contains("/archive/") {
+    return Data(#"{"progress":{"revision":"0","archiveIndexHash":"ah","archiveIds":[]}}"#.utf8)
+   }
+   return Data(#"{"progress":{"revision":"0","markerIndexHash":"mh","pointIds":[]}}"#.utf8)
+  }
+
+  precondition(sync.automaticSync(for: account))
+  sync.resume(map: map, account: account)
+  let first = NWPathMonitor.latest!
+  sync.setAutomaticSync(false, map: map, account: account)
+  precondition(first.cancelled)
+  precondition(!ProgressSync(defaults: defaults).automaticSync(for: account))
+  OEMAPI.base = URL(string: "http://localhost:8787/path")!
+  precondition(!sync.automaticSync(for: account), "A path on the same origin must share the preference")
+  OEMAPI.base = URL(string: "http://localhost:8788")!
+  precondition(sync.automaticSync(for: account), "A different origin must default to enabled")
+  OEMAPI.base = origin
+  account.user = .init(uid: "other")
+  account.sessionID = UUID()
+  precondition(sync.automaticSync(for: account), "A different account must default to enabled")
+  account.user = .init(uid: "test")
+  account.sessionID = UUID()
+  precondition(!sync.automaticSync(for: account))
+  first.emit(.unsatisfied)
+  first.emit(.satisfied)
+  sync.resume(map: map, account: account)
+  sync.localDidChange(map: map, account: account)
+  try await Task.sleep(for: .milliseconds(50))
+  precondition(runs == 0, "Disabled sync ran a queued resume or reachability callback")
+
+  await sync.synchronize(map: map, account: account)
+  precondition(runs == 1 && sync.lastSyncedAt != nil, "Manual sync must work while disabled")
+  sync.setAutomaticSync(true, map: map, account: account)
+  let second = NWPathMonitor.latest!
+  sync.setAutomaticSync(true, map: map, account: account)
+  second.emit(.satisfied)
+  try await Task.sleep(for: .milliseconds(50))
+  precondition(runs == 2 && !sync.busy, "Re-enabling must resume once even if the first path is reachable")
+  second.emit(.unsatisfied)
+  try await Task.sleep(for: .milliseconds(20))
+  second.emit(.satisfied)
+  sync.setAutomaticSync(false, map: map, account: account)
+  sync.setAutomaticSync(true, map: map, account: account)
+  try await Task.sleep(for: .milliseconds(50))
+  precondition(runs == 3, "Queued callback from the previous enablement must stay invalid")
+
+  hold = true
+  for _ in 0..<10 { sync.localDidChange(map: map, account: account) }
+  for _ in 0..<100 where heldManifest == nil { try await Task.sleep(for: .milliseconds(10)) }
+  guard let continuation = heldManifest else { preconditionFailure("Dirty timer did not start sync") }
+  // Start another dirty timer while the current automatic operation is held.
+  // Its busy-path retry must be cancelled independently of the active request.
+  sync.localDidChange(map: map, account: account)
+  try await Task.sleep(for: .milliseconds(100))
+  sync.setAutomaticSync(false, map: map, account: account)
+  precondition(sync.busy, "Disabling must allow an in-flight operation to finish")
+  hold = false
+  continuation.resume()
+  try await Task.sleep(for: .milliseconds(2100))
+  precondition(runs == 4 && !sync.busy && sync.error == nil && sync.lastSyncedAt != nil,
+               "Disabling must cancel the dirty retry and allow the in-flight operation to finish")
+
+  let third = NWPathMonitor.latest!
+  sync.setAutomaticSync(true, map: map, account: account)
+  try await Task.sleep(for: .milliseconds(50))
+  sync.localDidChange(map: map, account: account)
+  sync.setAutomaticSync(false, map: map, account: account)
+  account.user = .init(uid: "other")
+  account.sessionID = UUID()
+  sync.resume(map: map, account: account)
+  third.emit(.satisfied)
+  try await Task.sleep(for: .milliseconds(2100))
+  precondition(runs == 6 && sync.automaticSync(for: account), "Old-account timers must not sync the new session")
+  print("PASS: automatic sync default, origin and account isolation, queued resume, stale reachability, manual sync while off, single re-enable, in-flight completion, dirty retry and account switching")
+ }
+
+ @MainActor static func reachabilityRecoveryCheck(_ manifest: URL) async throws {
+  let suite = "test.progress.reachability." + UUID().uuidString
+  let defaults = UserDefaults(suiteName: suite)!
+  let sync = ProgressSync(defaults: defaults, archiveManifestURL: manifest)
+  defer { sync.resetSession(); defaults.removePersistentDomain(forName: suite) }
+  let account = AccountState()
+  let map = MapState()
+  var runs = 0
+  var heldRequest: CheckedContinuation<Void, Never>?
+  OEMAPI.handler = { path, _, _ in
+   if path == "progress/v1/manifest" {
+    runs += 1
+    if runs == 1 {
+     await withCheckedContinuation { heldRequest = $0 }
+     throw URLError(.notConnectedToInternet)
+    }
+   }
+   if path.hasSuffix("/manifest") { return Data("{}".utf8) }
+   if path.contains("/archive/") {
+    return Data(#"{"progress":{"revision":"0","archiveIndexHash":"ah","archiveIds":[]}}"#.utf8)
+   }
+   return Data(#"{"progress":{"revision":"0","markerIndexHash":"mh","pointIds":[]}}"#.utf8)
+  }
+
+  sync.resume(map: map, account: account)
+  for _ in 0..<100 where heldRequest == nil { try await Task.sleep(for: .milliseconds(5)) }
+  guard let heldRequest, let monitor = NWPathMonitor.latest else {
+   preconditionFailure("Initial automatic sync did not reach the held request")
+  }
+  monitor.emit(.unsatisfied)
+  try await Task.sleep(for: .milliseconds(20))
+  monitor.emit(.satisfied)
+  try await Task.sleep(for: .milliseconds(20))
+  precondition(sync.busy && runs == 1, "The recovery signal must arrive during the held sync")
+  heldRequest.resume()
+  for _ in 0..<100 where sync.lastSyncedAt == nil { try await Task.sleep(for: .milliseconds(5)) }
+  precondition(runs == 2 && !sync.busy && sync.error == nil && sync.lastSyncedAt != nil,
+               "Reachability recovery must retry once after the failing sync finishes")
+  print("PASS: reachability recovery during an in-flight failure")
  }
 }
